@@ -4,6 +4,9 @@
 
 * Speed up HPACK decoding by passing indexed headers directly to the decoder callback
 
+* Reuse HPACK dynamic-table entries for repeated response statuses such as `201`
+  instead of inserting the same status again
+
 ## [4.7.1] - 2026-11-23
 
 * Keep up to 256 released header maps per thread for reuse, matching the
