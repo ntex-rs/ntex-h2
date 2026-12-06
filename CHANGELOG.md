@@ -1,5 +1,9 @@
 # Changes
 
+## [4.7.2] - 2026-12-06
+
+* Speed up HPACK decoding by passing indexed headers directly to the decoder callback
+
 ## [4.7.1] - 2026-11-23
 
 * Keep up to 256 released header maps per thread for reuse, matching the
