@@ -475,6 +475,29 @@ mod test {
         assert_eq!(1, res.len());
     }
 
+    /// STATEMENT: Repeated `:status` values outside the static table reuse distinct dynamic entries.
+    ///
+    /// HOW:
+    /// - Encode `201` and `202` as literals and check their values.
+    /// - Encode each again and check it references its own entry without growing the table.
+    #[test]
+    fn test_repeated_statuses_are_indexed() {
+        let mut encoder = Encoder::default();
+        let statuses = [StatusCode::CREATED, StatusCode::ACCEPTED];
+
+        for status in statuses {
+            let res = encode(&mut encoder, vec![Header::Status(status)]);
+            assert_eq!(res[0], 0x40 | 8);
+            assert_eq!(huff_decode(&res[2..]).as_ref(), status.as_str().as_bytes());
+        }
+
+        for (status, index) in statuses.into_iter().zip([63, 62]) {
+            let res = encode(&mut encoder, vec![Header::Status(status)]);
+            assert_eq!(*res, [0x80 | index]);
+        }
+        assert_eq!(encoder.table.len(), 2);
+    }
+
     /// STATEMENT: Different values for a static header name use incrementally indexed literals.
     ///
     /// HOW:

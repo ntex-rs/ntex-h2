@@ -259,6 +259,7 @@ impl<'a> HeaderRef<'a> {
             | (HeaderRef::Path(a), Header::Path(b))
             | (HeaderRef::Protocol(a), Header::Protocol(b)) => a == b,
             (HeaderRef::Method(a), Header::Method(b)) => a == b,
+            (HeaderRef::Status(a), Header::Status(b)) => a == b,
             _ => false,
         }
     }
