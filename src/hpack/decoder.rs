@@ -290,9 +290,9 @@ impl Decoder {
                 Representation::Indexed => {
                     // tracing::trace!(rem = src.remaining(), kind = %"Indexed");
                     can_resize = false;
-                    let entry = self.decode_indexed(src)?;
+                    let index = decode_int(src, 7)?;
+                    self.table.visit(index, &mut f)?;
                     src.commit();
-                    f(entry);
                 }
                 Representation::LiteralWithIndexing => {
                     // tracing::trace!(rem = src.remaining(), kind = %"LiteralWithIndexing");
@@ -355,11 +355,6 @@ impl Decoder {
         self.table.set_max_size(new_size);
 
         Ok(())
-    }
-
-    fn decode_indexed(&self, buf: &mut Input<'_>) -> Result<Header, DecoderError> {
-        let index = decode_int(buf, 7)?;
-        self.table.get(index)
     }
 
     fn decode_literal(
@@ -673,7 +668,7 @@ impl Table {
         self.size
     }
 
-    /// Returns the entry located at the given index.
+    /// Visits the entry at the given index.
     ///
     /// The table is 1-indexed and constructed in such a way that the first
     /// entries belong to the static table, followed by entries in the dynamic
@@ -683,20 +678,19 @@ impl Table {
     ///
     /// [HPACK section 2.3.3]: https://www.rfc-editor.org/rfc/rfc7541#section-2.3.3
     #[inline]
-    pub(super) fn get(&self, index: usize) -> Result<Header, DecoderError> {
-        if index == 0 {
-            return Err(DecoderError::InvalidTableIndex);
+    fn visit(&self, index: usize, f: &mut impl FnMut(Header)) -> Result<(), DecoderError> {
+        match index {
+            0 => return Err(DecoderError::InvalidTableIndex),
+            1..=61 => f(get_static(index)),
+            _ => {
+                let entry = self
+                    .entries
+                    .get(index - 62)
+                    .ok_or(DecoderError::InvalidTableIndex)?;
+                f(entry.clone());
+            }
         }
-
-        if index <= 61 {
-            return Ok(get_static(index));
-        }
-
-        // Convert the index for lookup in the entries structure.
-        match self.entries.get(index - 62) {
-            Some(e) => Ok(e.clone()),
-            None => Err(DecoderError::InvalidTableIndex),
-        }
+        Ok(())
     }
 
     /// Checks that the index refers to an existing entry.
@@ -1218,7 +1212,7 @@ mod test {
             ]
         );
         assert_eq!(
-            de.table.get(62).unwrap(),
+            de.table.entries[0],
             Header::new(&foo, Bytes::from_static(b"bar")).unwrap()
         );
     }
@@ -1241,6 +1235,54 @@ mod test {
             de.table.get_with_value(0, Bytes::new()),
             Err(DecoderError::InvalidTableIndex)
         ));
+    }
+
+    /// STATEMENT: A missing indexed field neither emits a header nor consumes its representation.
+    ///
+    /// HOW:
+    /// - Precede index zero or the missing first dynamic entry with an indexed `:method` and
+    ///   the final static entry. Check the two callbacks and the remaining invalid byte.
+    #[test]
+    fn indexed_lookup_failure_keeps_representation() {
+        for bad in [0x80, 0xbe] {
+            let mut src = Bytes::from(vec![0x82, 0xbd, bad]);
+            let mut headers = Vec::new();
+            let res = Decoder::default().decode(&mut src, |h| headers.push(h));
+            assert_eq!(res, Err(DecoderError::InvalidTableIndex));
+            assert_eq!(headers, [Header::Method(Method::GET), get_static(61)]);
+            assert_eq!(src.as_ref(), &[bad]);
+        }
+    }
+
+    /// STATEMENT: Resuming a split integer emits its dynamic entry once in table order.
+    ///
+    /// HOW:
+    /// - Populate 66 dynamic entries, decode the newest and an incomplete reference to the oldest.
+    /// - Supply the missing octet and check that only the oldest entry is emitted on retry.
+    #[test]
+    fn indexed_continuation_resumes_without_duplicate_callback() {
+        let mut de = Decoder::default();
+        let first = Header::Path(ByteString::from("/first"));
+        let last = Header::Path(ByteString::from("/last"));
+        de.table.insert(first.clone());
+        for _ in 0..64 {
+            de.table.insert(Header::Path(ByteString::from("/other")));
+        }
+        de.table.insert(last.clone());
+        let mut src = Bytes::from_static(&[0xbe, 0xff]);
+        let mut headers = Vec::new();
+        assert_eq!(
+            de.decode(&mut src, |h| headers.push(h)),
+            Err(DecoderError::NeedMore(NeedMore::IntegerUnderflow))
+        );
+        assert_eq!(headers.as_slice(), std::slice::from_ref(&last));
+        assert_eq!(src.as_ref(), &[0xff]);
+        let mut complete = src.to_vec();
+        complete.push(0);
+        let mut src = Bytes::from(complete);
+        de.decode(&mut src, |h| headers.push(h)).unwrap();
+        assert_eq!(headers, [last, first]);
+        assert!(src.is_empty());
     }
 
     /// Encodes a Huffman `:path` literal that names static index 4.
@@ -1303,7 +1345,7 @@ mod test {
         let mut indexed = block.clone();
         indexed[0] = 0x44;
         assert_eq!(decode_one_path(&mut de, &indexed).unwrap(), PATH);
-        assert_eq!(de.table.get(62).unwrap(), Header::Path(ByteString::from(PATH)));
+        assert_eq!(de.table.entries[0], Header::Path(ByteString::from(PATH)));
 
         de.release();
         assert_eq!(cached_paths(&de), Vec::<(&[u8], Option<&str>)>::new());
