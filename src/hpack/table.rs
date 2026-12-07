@@ -10,6 +10,7 @@ pub(super) struct Table {
     mask: usize,
     indices: Vec<Option<Pos>>,
     slots: VecDeque<Slot>,
+    values: Option<Box<ValueIndex>>,
     inserted: usize,
     // Size is in bytes
     size: usize,
@@ -52,8 +53,69 @@ struct Pos {
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 struct HashValue(usize);
 
+/// Secondary index for regular fields. Positions are relative to the insertion
+/// counter, so pushing a new slot does not invalidate older positions.
+#[derive(Debug)]
+struct ValueIndex {
+    hasher: foldhash::fast::RandomState,
+    entries: hashbrown::HashTable<usize>,
+}
+
+impl ValueIndex {
+    #[cold]
+    fn new(slots: &VecDeque<Slot>, inserted: usize) -> Self {
+        let mut index = Self {
+            hasher: foldhash::fast::RandomState::default(),
+            entries: hashbrown::HashTable::with_capacity(slots.len()),
+        };
+        for i in 0..slots.len() {
+            index.insert(slots, inserted, i);
+        }
+        index
+    }
+
+    fn find(
+        &self,
+        slots: &VecDeque<Slot>,
+        inserted: usize,
+        name_hash: HashValue,
+        header: HeaderRef<'_>,
+    ) -> Option<usize> {
+        let hash = self.hasher.hash_one((name_hash.0, header.value_slice()));
+        self.entries
+            .find(hash, |pos| {
+                let slot = &slots[pos.wrapping_add(inserted)];
+                slot.hash == name_hash
+                    && slot.header.name() == header.name()
+                    && header.value_eq(&slot.header)
+            })
+            .map(|pos| pos.wrapping_add(inserted))
+    }
+
+    fn insert(&mut self, slots: &VecDeque<Slot>, inserted: usize, i: usize) {
+        if matches!(slots[i].header, Header::Field { .. }) {
+            let hash = |slot: &Slot| self.hasher.hash_one((slot.hash.0, slot.header.value_slice()));
+            self.entries
+                .insert_unique(hash(&slots[i]), i.wrapping_sub(inserted), |pos| {
+                    hash(&slots[pos.wrapping_add(inserted)])
+                });
+        }
+    }
+
+    fn remove(&mut self, slot: &Slot, pos: usize) {
+        if matches!(slot.header, Header::Field { .. }) {
+            let hash = self.hasher.hash_one((slot.hash.0, slot.header.value_slice()));
+            self.entries
+                .find_entry(hash, |p| *p == pos)
+                .expect("evicted field is in the value index")
+                .remove();
+        }
+    }
+}
+
 const MAX_SIZE: usize = 1 << 16;
 const DYN_OFFSET: usize = 62;
+const VALUE_INDEX_THRESHOLD: usize = 8;
 
 macro_rules! probe_loop {
     ($probe_var: ident < $len: expr, $body: expr) => {
@@ -76,6 +138,7 @@ impl Table {
                 mask: 0,
                 indices: vec![],
                 slots: VecDeque::new(),
+                values: None,
                 inserted: 0,
                 size: 0,
                 max_size,
@@ -88,6 +151,7 @@ impl Table {
                 mask: capacity.wrapping_sub(1),
                 indices: vec![None; capacity],
                 slots: VecDeque::with_capacity(usable_capacity(capacity)),
+                values: None,
                 inserted: 0,
                 size: 0,
                 max_size,
@@ -216,17 +280,35 @@ impl Table {
         let head_real = head.wrapping_add(self.inserted);
         let mut real_idx = head_real;
 
-        loop {
+        for depth in 1.. {
             if header.value_eq(&self.slots[real_idx].header) {
                 // We have a full match!
                 return Index::Indexed(real_idx + DYN_OFFSET);
             }
 
-            match self.slots[real_idx].next {
-                Some(next) if next.wrapping_add(self.inserted) < self.slots.len() => {
-                    real_idx = next.wrapping_add(self.inserted);
+            let Some(next) = self.slots[real_idx].next else { break };
+            real_idx = next.wrapping_add(self.inserted);
+            if real_idx >= self.slots.len() {
+                break;
+            }
+
+            // Keep the head hit cheap. Build the secondary index only when an
+            // actual same-name search would otherwise examine a ninth value.
+            // A changing Date alone would allocate an index on every active
+            // connection. Search older dates normally until another field builds it.
+            if (depth == VALUE_INDEX_THRESHOLD || (depth == 1 && self.values.is_some()))
+                && let HeaderRef::Field { name, value } = header
+                && (self.values.is_some() || *name != header::DATE)
+            {
+                if value.as_bytes().len() <= self.max_size {
+                    let values = self
+                        .values
+                        .get_or_insert_with(|| Box::new(ValueIndex::new(&self.slots, self.inserted)));
+                    if let Some(i) = values.find(&self.slots, self.inserted, hash, header) {
+                        return Index::Indexed(i + DYN_OFFSET);
+                    }
                 }
-                _ => break,
+                break;
             }
         }
 
@@ -341,9 +423,15 @@ impl Table {
             header: header.detach(),
             next,
         });
+        if let Some(values) = &mut self.values {
+            values.insert(&self.slots, self.inserted, 0);
+        }
     }
 
     pub(super) fn resize(&mut self, size: usize) {
+        if size < self.max_size {
+            self.values = None;
+        }
         self.max_size = size;
         self.version = self.version.wrapping_add(1);
 
@@ -381,6 +469,9 @@ impl Table {
 
         // Remove the header
         let slot = self.slots.pop_back().unwrap();
+        if let Some(values) = &mut self.values {
+            values.remove(&slot, pos_idx);
+        }
         let mut probe = desired_pos(self.mask, slot.hash);
         let mut dist = 0;
 
@@ -758,6 +849,110 @@ mod tests {
     use ntex_http::{HeaderName, HeaderValue};
 
     use super::*;
+
+    /// STATEMENT: A long field chain reuses older values by name, including
+    /// after the insertion counter wraps and the oldest entries are evicted.
+    ///
+    /// HOW:
+    /// - Fill a 16-entry table near counter wrap, then insert four of the same
+    ///   values under another name to evict the four oldest entries.
+    /// - Check both names' surviving indices and reinsert an evicted value.
+    #[test]
+    fn value_index_tracks_live_fields() {
+        let a = HeaderName::from_static("x-a");
+        let b = HeaderName::from_static("x-b");
+        let values: Vec<_> = (0..16)
+            .map(|i| HeaderValue::from_bytes(format!("{i:02}").as_bytes()).unwrap())
+            .collect();
+        let field = |name, i: usize| HeaderRef::Field {
+            name,
+            value: &values[i],
+        };
+        let mut table = Table::new(16 * field(&a, 0).len(), 0);
+        table.inserted = usize::MAX - 7;
+
+        for i in 0..16 {
+            table.index(field(&a, i));
+        }
+        assert!(table.values.is_some());
+        for i in 4..8 {
+            table.index(field(&b, i));
+        }
+        for i in 4..16 {
+            assert!(matches!(table.index(field(&a, i)), Index::Indexed(n) if n == DYN_OFFSET + 19 - i));
+        }
+        for i in 4..8 {
+            assert!(matches!(table.index(field(&b, i)), Index::Indexed(n) if n == DYN_OFFSET + 7 - i));
+        }
+        assert!(matches!(table.index(field(&a, 3)), Index::InsertedValue(..)));
+    }
+
+    /// STATEMENT: Short searches do not allocate a value index, and a table
+    /// size reduction releases an existing index without losing surviving hits.
+    ///
+    /// HOW:
+    /// - Revisit eight distinct values before inserting enough to require the index.
+    /// - Shrink to two entries and check both indices, then clear the table and
+    ///   check that a previously indexed field is inserted anew after regrowth.
+    #[test]
+    fn value_index_is_lazy_and_released_on_shrink() {
+        let name = HeaderName::from_static("x-id");
+        let values: Vec<_> = (0..12).map(HeaderValue::from).collect();
+        let field = |i: usize| HeaderRef::Field {
+            name: &name,
+            value: &values[i],
+        };
+        let mut table = Table::new(4096, 0);
+        for i in (0..8).chain(0..8) {
+            table.index(field(i));
+        }
+        assert!(table.values.is_none());
+        for i in 8..12 {
+            table.index(field(i));
+        }
+        assert!(table.values.is_some());
+        table.resize(field(10).len() + field(11).len());
+        assert!(table.values.is_none());
+        assert!(matches!(table.index(field(10)), Index::Indexed(63)));
+        assert!(matches!(table.index(field(11)), Index::Indexed(62)));
+        table.resize(0);
+        table.resize(4096);
+        assert!(matches!(table.index(field(10)), Index::Inserted(_)));
+    }
+
+    /// STATEMENT: Changing `Date` values do not create a secondary index, and
+    /// older dates remain addressable before and after another field creates one.
+    ///
+    /// HOW:
+    /// - Insert sixteen dates and look up the oldest without building the index.
+    /// - Insert a long chain for a different field and check the same date's new index.
+    #[test]
+    fn dates_do_not_create_the_value_index() {
+        let id = HeaderName::from_static("x-id");
+        let date = header::DATE;
+        let values: Vec<_> = (0..16)
+            .map(|s| {
+                HeaderValue::from_bytes(format!("Sun, 06 Nov 1994 08:49:{s:02} GMT").as_bytes()).unwrap()
+            })
+            .collect();
+        let field = |name, i: usize| HeaderRef::Field {
+            name,
+            value: &values[i],
+        };
+        let mut table = Table::new(4096, 0);
+
+        for i in 0..16 {
+            table.index(field(&date, i));
+        }
+        assert!(matches!(table.index(field(&date, 0)), Index::Indexed(n) if n == DYN_OFFSET + 15));
+        assert!(table.values.is_none());
+
+        for i in 0..16 {
+            table.index(field(&id, i));
+        }
+        assert!(table.values.is_some());
+        assert!(matches!(table.index(field(&date, 0)), Index::Indexed(n) if n == DYN_OFFSET + 31));
+    }
 
     /// STATEMENT: Inserted dynamic-table values do not retain a larger shared source
     /// allocation.
