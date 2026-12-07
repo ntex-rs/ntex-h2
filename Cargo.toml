@@ -36,6 +36,7 @@ ntex-util = "4.11"
 bitflags = "2"
 fastrand = "2.3"
 foldhash = "0.2"
+hashbrown = { version = "0.17", default-features = false }
 log = "0.4"
 pin-project-lite = "0.2"
 thiserror = "2"
