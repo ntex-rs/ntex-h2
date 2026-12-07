@@ -1,12 +1,10 @@
 # Changes
 
-## [4.7.3] - unreleased
+## [4.7.2] - 2026-12-07
 
 * Speed up HPACK encoding when a field such as `x-request-id` has many different
   values in the dynamic table, without changing the encoded headers. Changes to
   `Date` alone do not allocate the extra index.
-
-## [4.7.2] - 2026-12-06
 
 * Speed up HPACK decoding by passing indexed headers directly to the decoder callback
 
