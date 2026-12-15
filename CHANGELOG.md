@@ -90,6 +90,13 @@
   the released capacity could cross the update threshold before the stream
   closed or was reset, so the peer got a useless stream `WINDOW_UPDATE`
 
+* Send `GOAWAY` with `INTERNAL_ERROR` and close the connection when the control
+  service is not ready, also while the publish service is ready
+  (RFC 9113 §6.8). Before, with a ready publish service the failure was
+  ignored, and requests were served until the next control event. When both
+  services failed, the connection closed without `GOAWAY`, since the
+  dispatcher's stop item waits for readiness and never reached the service
+
 ## [4.7.2] - 2026-12-07
 
 * Speed up HPACK encoding when a field such as `x-request-id` has many different

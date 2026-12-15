@@ -33,6 +33,8 @@ struct Inner<Err, PErr> {
     control: Option<Pipeline<Control<PErr>, ControlAck, Err>>,
     connection: Connection,
     disconnected: Cell<bool>,
+    /// A service failed, the connection is released and closed.
+    failed: Cell<bool>,
 }
 
 impl<Err: 'static, PErr: 'static> Dispatcher<Err, PErr> {
@@ -48,6 +50,7 @@ impl<Err: 'static, PErr: 'static> Dispatcher<Err, PErr> {
                 connection,
                 control,
                 disconnected: Cell::new(false),
+                failed: Cell::new(false),
             }),
         }
     }
@@ -126,6 +129,27 @@ impl<Err: 'static, PErr: 'static> Dispatcher<Err, PErr> {
                 let _ = call.await;
             });
         }
+    }
+
+    /// Releases the open streams, sends `GOAWAY` and closes the connection
+    /// once a service fails.
+    ///
+    /// The dispatcher delivers no further items, pending handlers must not
+    /// block the shutdown.
+    fn service_failed(&self) {
+        if self.inner.failed.replace(true) {
+            return;
+        }
+        let streams = self.connection.disconnect();
+        self.handle_connection_error(
+            streams,
+            &Error::new(OperationError::Disconnected, self.connection.service()),
+        );
+        self.inner.connection.encode(
+            GoAway::new(Reason::INTERNAL_ERROR)
+                .set_last_stream_id(self.inner.connection.last_stream_id()),
+        );
+        self.inner.connection.close();
     }
 
     async fn settings(&self, settings: Settings) -> CallResult<Err> {
@@ -241,18 +265,7 @@ impl<Err: 'static, PErr: 'static> Dispatcher<Err, PErr> {
                 control(Control::peer_gone(err), &self.inner).await
             }
             DispReason::Service => {
-                // the dispatcher does not deliver any further items, release the
-                // open streams so pending handlers do not block the shutdown
-                let streams = self.connection.disconnect();
-                self.handle_connection_error(
-                    streams,
-                    &Error::new(OperationError::Disconnected, self.connection.service()),
-                );
-                self.inner.connection.encode(
-                    GoAway::new(Reason::INTERNAL_ERROR)
-                        .set_last_stream_id(self.inner.connection.last_stream_id()),
-                );
-                self.inner.connection.close();
+                self.service_failed();
                 Ok(None)
             }
         }
@@ -275,12 +288,17 @@ where
             (self.inner.publish.ready().await, Ok(()))
         };
 
-        if let Err(e) = res1 {
-            if let Err(e) = res2 {
+        match (res1, res2) {
+            // control service is failed, connection events cannot be handled.
+            // The dispatcher stop item waits for readiness, so it is not
+            // delivered while the failure persists.
+            (_, Err(e)) => {
+                self.service_failed();
                 Err(e)
-            } else {
-                // publish service is failed, streams cannot be processed.
-                // control service decides on GOAWAY frame, connection is closed
+            }
+            // publish service is failed, streams cannot be processed.
+            // control service decides on GOAWAY frame, connection is closed
+            (Err(e), Ok(())) => {
                 self.connection.disconnect();
                 control(
                     Control::error(e, self.inner.connection.last_stream_id()),
@@ -289,8 +307,7 @@ where
                 .await
                 .map(|_| ())
             }
-        } else {
-            Ok(())
+            (Ok(()), Ok(())) => Ok(()),
         }
     }
 
@@ -627,6 +644,7 @@ mod tests {
             control: Some(Pipeline::new((), async |msg: Control<()>| Ok::<_, ()>(msg.ack()))),
             connection,
             disconnected: Cell::new(false),
+            failed: Cell::new(false),
         };
         (inner, io, ctx.take().unwrap())
     }
