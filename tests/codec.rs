@@ -714,6 +714,107 @@ fn stream_level_header_errors_keep_hpack_state() {
     }
 }
 
+/// STATEMENT: A control character, space or DEL in a `:authority`, `:scheme`, `:path` or
+/// `:protocol` value makes the request malformed, also when the value comes from the HPACK
+/// dynamic table or the `:path` cache, while other visible and non-ASCII values are accepted.
+///
+/// HOW:
+/// - Decode each of these pseudo-headers with NUL, CR, LF, tab, space, `0x1f` or DEL at the
+///   start, middle or end of a 1, 3, 5, 8 or 23 byte value and assert
+///   `FrameError::MalformedMessage`.
+/// - Send an invalid `:path` with the static name three times, so the last one would hit the
+///   cache, invalid values for the static `:scheme` and never-indexed `:path` names and for a
+///   `:protocol` name from the dynamic table, and an invalid `:authority` added to the dynamic
+///   table after a valid entry, then reference that entry after a table size update evicts the
+///   valid ones; assert all are malformed.
+/// - Decode valid values with `:`, `?`, `%`, `~` and UTF-8, and a request that references the
+///   dynamic entries, asserting the values are unchanged and the HPACK state is in sync.
+#[test]
+fn pseudo_values_with_controls_are_malformed() {
+    let codec = Codec::default();
+    let mut id = 1;
+    let mut decode = |block: &[u8]| {
+        let res = codec.decode(&mut BytesMut::from(&raw_frame(1, END_HEADERS, id, block)[..]));
+        id += 2;
+        (res, id - 2)
+    };
+
+    for name in [&b":authority"[..], b":scheme", b":path", b":protocol"] {
+        for ch in [0, b'\r', b'\n', b'\t', b' ', 0x1f, 0x7f] {
+            for len in [1, 3, 5, 8, 23] {
+                for pos in [0, len / 2, len - 1] {
+                    let mut value = vec![b'a'; len];
+                    value[pos] = ch;
+                    let mut block = vec![0x82];
+                    block.extend(literal_field(name, &value));
+                    let (res, id) = decode(&block);
+                    assert_invalid(res, frame::Kind::Headers, id, FrameError::MalformedMessage);
+                }
+            }
+        }
+    }
+
+    // `:path` with the static name, the path cache admits a key on a miss, fills
+    // it when seen again and returns it on the third time
+    for _ in 0..3 {
+        let (res, id) = decode(&[0x82, 0x86, 0x04, 2, b'/', b'\n']);
+        assert_invalid(res, frame::Kind::Headers, id, FrameError::MalformedMessage);
+    }
+
+    // values for names from the tables, `:scheme` without indexing, `:path` never
+    // indexed so it skips the path cache, and `:protocol` from the dynamic table
+    let mut block = vec![0x82, 0x86, 0x84, 0x40, 9];
+    block.extend_from_slice(b":protocol");
+    block.push(9);
+    block.extend_from_slice(b"websocket");
+    assert!(matches!(decode(&block).0, Ok(Some(frame::Frame::Headers(_)))));
+    for block in [
+        &[0x82, 0x06, 3, b'h', b'\n', b'p'][..],
+        &[0x82, 0x14, 2, b'/', b' '],
+        &[0x82, 0x0f, 0x2f, 2, b'w', 0x7f],
+    ] {
+        let (res, id) = decode(block);
+        assert_invalid(res, frame::Kind::Headers, id, FrameError::MalformedMessage);
+    }
+
+    // `:authority` with incremental indexing, stays in the dynamic table after
+    // `:scheme: https`
+    let (res, id) = decode(&[
+        0x82, 0x84, 0x46, 5, b'h', b't', b't', b'p', b's', 0x41, 3, b'a', b'\r', b'b',
+    ]);
+    assert_invalid(res, frame::Kind::Headers, id, FrameError::MalformedMessage);
+    // a table size update to 45 evicts the valid entries and keeps the rejected one
+    let (res, id) = decode(&[0x3f, 0x0e, 0x82, 0x86, 0x84, 0xbe]);
+    assert_invalid(res, frame::Kind::Headers, id, FrameError::MalformedMessage);
+
+    // valid values with the table size restored to 4096, the new entry moves
+    // the rejected one to index 63
+    let mut block = vec![0x3f, 0xe1, 0x1f, 0x82, 0x41, 16];
+    block.extend_from_slice(b"example.com:8080");
+    block.extend(literal_field(b":scheme", b"https"));
+    block.extend(literal_field(b":path", "/a/ü?q=%20&x=~".as_bytes()));
+    block.extend(literal_field(b":protocol", b"websocket"));
+    let (res, _) = decode(&block);
+    match res {
+        Ok(Some(frame::Frame::Headers(hdrs))) => {
+            let pseudo = hdrs.pseudo();
+            assert_eq!(pseudo.authority, Some("example.com:8080".into()));
+            assert_eq!(pseudo.scheme, Some("https".into()));
+            assert_eq!(pseudo.path, Some("/a/ü?q=%20&x=~".into()));
+            assert_eq!(pseudo.protocol.as_ref().map(|p| p.as_str()), Some("websocket"));
+        }
+        res => panic!("unexpected result: {res:?}"),
+    }
+    let (res, id) = decode(&[0x82, 0x86, 0x84, 0xbf]);
+    assert_invalid(res, frame::Kind::Headers, id, FrameError::MalformedMessage);
+    match decode(&[0x82, 0x86, 0x84, 0xbe]).0 {
+        Ok(Some(frame::Frame::Headers(hdrs))) => {
+            assert_eq!(hdrs.pseudo().authority, Some("example.com:8080".into()));
+        }
+        res => panic!("unexpected result: {res:?}"),
+    }
+}
+
 /// STATEMENT: The send-side HPACK table size remains capped at 4096 even when the peer allows
 /// more.
 ///

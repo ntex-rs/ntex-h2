@@ -527,11 +527,14 @@ impl HeaderBlock {
                 }
             }
         });
+        // a pseudo-header value with a control character, space or DEL,
+        // RFC 9113 §8.2.1
+        let invalid_pseudo = decoder.take_invalid_pseudo();
 
         if let Err(e) = res {
             log::trace!("hpack decoding error; err={e:?}");
             Err(e.into())
-        } else if malformed {
+        } else if malformed || invalid_pseudo {
             log::trace!("malformed message");
             Err(FrameError::MalformedMessage)
         } else if too_many_headers {
