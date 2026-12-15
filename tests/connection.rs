@@ -2,7 +2,7 @@
 use std::{cell::Cell, io, net, rc::Rc, time::SystemTime};
 
 use ::openssl::ssl::{AlpnError, SslAcceptor, SslConnector, SslFiletype, SslMethod, SslVerifyMode};
-use ntex::http::{self, HeaderMap, HttpService, Method, Response, openssl, test};
+use ntex::http::{self, HeaderMap, HttpService, Method, Response, test};
 use ntex::service::{Pipeline, cfg::SharedCfg, fn_service};
 use ntex::time::{Millis, Seconds, sleep};
 use ntex::{Service, channel::oneshot, connect::openssl, io::IoBoxed, util::Bytes};
@@ -10,7 +10,7 @@ use ntex_error::ErrorDiagnostic;
 use ntex_h2::client::{self, Client, ClientError, SimpleClient};
 use ntex_h2::{Codec, MessageKind, ServiceConfig, frame, frame::Reason};
 
-fn ssl_acceptor() -> SslAcceptor {
+fn ssl_acceptor() -> ntex::server::openssl::SslAcceptor {
     // load ssl keys
     let mut builder = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     builder
@@ -32,13 +32,13 @@ fn ssl_acceptor() -> SslAcceptor {
         .set_alpn_protos(b"\x08http/1.1\x02h2")
         .expect("Cannot contrust SslAcceptor");
 
-    builder.build()
+    ntex::server::openssl::SslAcceptor::new(builder.build())
 }
 
 async fn start_server() -> test::TestServer {
     test::server_with_config(
         async move |_| {
-            openssl(
+            http::over_tls(
                 ssl_acceptor(),
                 HttpService::h2(async move |mut req: http::Request| {
                     let mut pl = req.take_payload();
@@ -697,7 +697,7 @@ async fn test_stream_reservation_graceful_disconnect() {
     // completed stream does not close connection with reserved stream
     let srv = test::server_with_config(
         async move |_| {
-            openssl(
+            http::over_tls(
                 ssl_acceptor(),
                 HttpService::h2(async move |mut req: http::Request| {
                     let mut pl = req.take_payload();
@@ -1281,7 +1281,7 @@ async fn test_padding_is_flow_controlled() {
 async fn start_idle_server(cfg: ServiceConfig) -> test::TestServer {
     test::server_with_config(
         async move |_| {
-            openssl(
+            http::over_tls(
                 ssl_acceptor(),
                 HttpService::h2(async move |_: http::Request| {
                     sleep(Millis(10_000)).await;
@@ -1654,7 +1654,7 @@ async fn test_goaway_on_reset2() {
 async fn test_ping_timeout_on_idle() {
     let srv = test::server_with_config(
         async move |_| {
-            openssl(
+            http::over_tls(
                 ssl_acceptor(),
                 HttpService::h2(async move |mut req: http::Request| {
                     let mut pl = req.take_payload();
@@ -1705,7 +1705,7 @@ async fn test_ping_timeout_on_idle() {
 async fn test_ping_timeout_unexpected_ack() {
     let srv = test::server_with_config(
         async move |_| {
-            openssl(
+            http::over_tls(
                 ssl_acceptor(),
                 HttpService::h2(async move |_: http::Request| {
                     Ok::<_, io::Error>(Response::Ok().body("test body"))
@@ -1754,7 +1754,7 @@ async fn test_ping_timeout_unexpected_ack() {
 async fn test_max_headers() {
     let srv = test::server_with_config(
         async move |_| {
-            openssl(
+            http::over_tls(
                 ssl_acceptor(),
                 HttpService::h2(|_: http::Request| async move {
                     Ok::<_, io::Error>(Response::Ok().body("test body"))
@@ -1921,7 +1921,7 @@ async fn test_invalid_pseudo_reset_stream() {
 #[ntex::test]
 async fn test_client_max_headers() {
     let srv = test::server(async move |_| {
-        openssl(
+        http::over_tls(
             ssl_acceptor(),
             HttpService::h2(|req: http::Request| async move {
                 let mut resp = Response::Ok();
@@ -2061,7 +2061,7 @@ async fn test_capacity_timeout() {
 async fn test_con_lifetime() {
     let srv = test::server_with_config(
         async move |_| {
-            openssl(
+            http::over_tls(
                 ssl_acceptor(),
                 HttpService::h2(|_: http::Request| async move {
                     Ok::<_, io::Error>(Response::Ok().body("test body"))
@@ -2137,7 +2137,7 @@ async fn test_priority_invalid_length() {
 async fn start_echo_server() -> test::TestServer {
     test::server_with_config(
         async move |_| {
-            openssl(
+            http::over_tls(
                 ssl_acceptor(),
                 HttpService::h2(async move |req: http::Request| {
                     let body = format!("{} {}", req.method(), req.uri());
