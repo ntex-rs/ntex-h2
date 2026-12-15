@@ -49,8 +49,9 @@ impl Window {
             return None;
         }
 
+        // a zero threshold must not produce a zero increment (RFC 9113 §6.9)
         let available = max_size - self.window_size - (cap as i32);
-        if available < threshold_size.cast_signed() {
+        if available <= 0 || available < threshold_size.cast_signed() {
             None
         } else {
             self.window_size += available;

@@ -71,6 +71,13 @@
   all capacity is claimed revokes the claims and claims the capacity, since a
   stream that stopped polling `poll_send_capacity()` keeps its claim
 
+* Never send a `WINDOW_UPDATE` with a zero increment, which the peer must treat
+  as a `PROTOCOL_ERROR` (RFC 9113 §6.9). Before, with
+  `set_initial_window_size()` below 3 or `set_initial_connection_window_size()`
+  from 1 to 3, the update threshold was 0, so the settings acknowledgment or
+  consumed data that left nothing to reclaim sent a zero increment, and the
+  peer reset the stream or closed the connection
+
 ## [4.7.2] - 2026-12-07
 
 * Speed up HPACK encoding when a field such as `x-request-id` has many different

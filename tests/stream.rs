@@ -881,3 +881,133 @@ async fn settings_ack_with_max_window_keeps_early_stream() {
     );
     assert!(!client.is_closed());
 }
+
+/// STATEMENT: Stream windows below 3 bytes do not produce a stream `WindowUpdate` with a zero
+/// increment when the settings acknowledgment shrinks the window of an early stream.
+///
+/// HOW:
+/// - For initial windows of 0, 1, and 2, open a stream before acknowledgment, receive 1 byte,
+///   and hold its capacity unconsumed.
+/// - Acknowledge settings and assert stream 1 is neither sent a `WindowUpdate` nor reset.
+/// - Consume the byte and assert the only stream `WindowUpdate` has an increment of 1 and the
+///   client stays open.
+#[ntex::test]
+async fn settings_ack_with_tiny_window_skips_zero_update() {
+    for window in [0, 1, 2] {
+        let (cli, srv) = IoTest::create();
+        cli.remote_buffer_cap(1024 * 1024);
+        srv.remote_buffer_cap(1024 * 1024);
+        let cfg = SharedCfg::new("CLI")
+            .add(ntex_h2::ServiceConfig::new().set_initial_window_size(window))
+            .build();
+        let client = SimpleClient::new(Io::new(cli, cfg), false, "localhost".into());
+        let srv = RawServer {
+            io: srv,
+            codec: Codec::default(),
+            buf: RefCell::new(BytesMut::new()),
+        };
+        srv.send(frame::Settings::default());
+        sleep(Millis(20)).await;
+        let preface = srv.io.read_any();
+        srv.buf.borrow_mut().extend_from_slice(&preface[24..]);
+
+        let (_snd, rcv) = request(&client, Method::POST, false).await;
+        srv.response(1, HeaderMap::new(), false);
+        srv.data(1, "x", false);
+        assert!(matches!(next(&rcv).await, MessageKind::Headers { .. }));
+        let MessageKind::Data(_, cap) = next(&rcv).await else {
+            panic!("expected data")
+        };
+        let _ = srv.frames().await;
+
+        srv.send(frame::Settings::ack());
+        let frames = srv.frames().await;
+        assert!(
+            !frames.iter().any(|frm| matches!(
+                frm,
+                Frame::WindowUpdate(upd) if upd.stream_id() == 1
+            ) || matches!(frm, Frame::Reset(rst) if rst.stream_id() == 1)),
+            "{window}: {frames:?}"
+        );
+
+        cap.consume(1);
+        let updates: Vec<_> = srv
+            .frames()
+            .await
+            .into_iter()
+            .filter_map(|frm| match frm {
+                Frame::WindowUpdate(upd) if upd.stream_id() == 1 => Some(upd.size_increment()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(updates, [1], "{window}");
+        assert!(!client.is_closed());
+    }
+}
+
+/// STATEMENT: A connection window below 4 bytes does not produce a connection `WindowUpdate`
+/// with a zero increment when consumed data leaves nothing to reclaim.
+///
+/// HOW:
+/// - Configure a connection window of 3 and receive 65,532 bytes and then 1 byte on stream 1,
+///   holding every capacity until all data is received.
+/// - Consume the 65,532 bytes, which leaves the window 1 byte below its limit with that byte
+///   still unconsumed, then consume the last byte.
+/// - Assert the only connection `WindowUpdate` has an increment of 1 and the client stays open.
+#[ntex::test]
+async fn small_connection_window_skips_zero_update() {
+    const SENT: usize = 65_532;
+
+    let (cli, srv) = IoTest::create();
+    cli.remote_buffer_cap(1024 * 1024);
+    srv.remote_buffer_cap(1024 * 1024);
+    let cfg = SharedCfg::new("CLI")
+        .add(ntex_h2::ServiceConfig::new().set_initial_connection_window_size(3))
+        .build();
+    let client = SimpleClient::new(Io::new(cli, cfg), false, "localhost".into());
+    let srv = RawServer {
+        io: srv,
+        codec: Codec::default(),
+        buf: RefCell::new(BytesMut::new()),
+    };
+    srv.send(frame::Settings::default());
+    srv.send(frame::Settings::ack());
+    sleep(Millis(20)).await;
+    let preface = srv.io.read_any();
+    srv.buf.borrow_mut().extend_from_slice(&preface[24..]);
+
+    let (_snd, rcv) = request(&client, Method::POST, false).await;
+    srv.response(1, HeaderMap::new(), false);
+    for chunk in vec![0u8; SENT].chunks(16_000) {
+        srv.send(frame::Data::new(1.into(), Bytes::copy_from_slice(chunk)));
+    }
+    srv.data(1, "x", false);
+    let mut held = Vec::new();
+    let mut received = 0;
+    while received < SENT + 1 {
+        match next(&rcv).await {
+            MessageKind::Data(data, cap) => {
+                received += data.len();
+                held.push((data.len() as u32, cap));
+            }
+            MessageKind::Headers { .. } => {}
+            kind => panic!("unexpected message: {kind:?}"),
+        }
+    }
+    let _ = srv.frames().await;
+
+    for (size, cap) in held {
+        cap.consume(size);
+    }
+    let updates: Vec<_> = srv
+        .frames()
+        .await
+        .into_iter()
+        .filter_map(|frm| match frm {
+            Frame::WindowUpdate(upd) if upd.stream_id().is_zero() => Some(upd.size_increment()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates, [1]);
+    assert!(!client.is_closed());
+}
