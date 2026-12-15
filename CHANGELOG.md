@@ -6,6 +6,11 @@
   dispatcher has not failed the stream yet. Before, a close raced with the
   dispatcher could keep the handler alive until the worker stopped
 
+* Wake the next stream waiting for connection send capacity when a stream that
+  got capacity from `send_capacity()` sends no data and ends with an empty
+  end of stream, trailers or a reset. Before, the waiting stream stalled until
+  its capacity timeout, or indefinitely without one
+
 ## [4.7.2] - 2026-12-07
 
 * Speed up HPACK encoding when a field such as `x-request-id` has many different

@@ -1005,6 +1005,10 @@ impl StreamRef {
                         self.0.send.get()
                     );
 
+                    // pass connection capacity left after sending to queued streams,
+                    // also if no data is sent after a successful `send_capacity()`
+                    let _guard = PassCapacity(&self.0.con);
+
                     // eof and empty data
                     if data.is_empty() {
                         if eof {
@@ -1017,9 +1021,6 @@ impl StreamRef {
                         }
                         return Ok(());
                     }
-
-                    // pass connection capacity left after sending to queued streams
-                    let _guard = PassCapacity(&self.0.con);
 
                     loop {
                         // the io write buffer is full, wait until the peer reads it
@@ -1109,6 +1110,9 @@ impl StreamRef {
             self.0.con.check_header_list_size(&pseudo, map.map())?;
             self.0.con.encode_headers_ref(self.0.id, &pseudo, map, true);
             self.0.state_send_close(None);
+
+            // pass connection capacity left unused after `send_capacity()` to queued streams
+            self.0.con.wake_blocked();
         }
         Ok(())
     }
@@ -1298,7 +1302,8 @@ struct CapacityWaiter<'a>(&'a StreamRef);
 impl Drop for CapacityWaiter<'_> {
     fn drop(&mut self) {
         // an abandoned wait passes its claim on, after a successful wait the
-        // capacity is passed on once the data is sent
+        // capacity is passed on once the stream sends data, closes its send
+        // side or is dropped
         if self.0.0.flags.get().contains(StreamFlags::WAIT_FOR_CAPACITY) {
             self.0.cancel_capacity_wait();
             self.0.release_claim();

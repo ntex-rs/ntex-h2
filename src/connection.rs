@@ -803,9 +803,12 @@ impl ConnectionState {
         if released {
             self.notify_capacity();
         }
-        // pass the capacity promised to the dropped stream to queued streams
+        // pass the capacity promised to the dropped stream, or left unused after
+        // its successful `send_capacity()`, to queued streams
         if claim > 0 {
             self.release_claim(claim);
+        }
+        if removed {
             self.wake_blocked();
         }
         let flags = self.flags.get();
@@ -4196,6 +4199,32 @@ mod tests {
         s.stream(0).reset(Reason::CANCEL);
         assert_eq!(s.wakes(), [1, 1]);
         assert_eq!(s.con().0.claimed.get(), 10);
+    }
+
+    /// STATEMENT: A sender that gets send capacity and then stops sending without data
+    /// passes the connection capacity to the next blocked sender.
+    ///
+    /// HOW:
+    /// - Block two senders without a capacity timeout, open the connection window for the
+    ///   first one and poll it ready, which releases its claim.
+    /// - Close the first sender with an empty end of stream, with trailers, or reset it.
+    /// - Verify the second sender is woken and gets the capacity.
+    #[ntex::test]
+    async fn test_capacity_without_data_passed_to_blocked_sender() {
+        for case in 0..3 {
+            let s = BlockedSenders::new(2, 10, Seconds::ZERO).await;
+            s.connection_update(10);
+            assert!(matches!(s.poll(0), std::task::Poll::Ready(Ok(10))));
+            assert_eq!(s.wakes(), [1, 0]);
+
+            match case {
+                0 => s.streams[0].send_payload(Bytes::new(), true).await.unwrap(),
+                1 => s.streams[0].send_trailers(HeaderMap::default()).unwrap(),
+                _ => assert!(s.streams[0].reset(Reason::CANCEL)),
+            }
+            assert_eq!(s.wakes(), [1, 1], "case {case}");
+            assert!(matches!(s.poll(1), std::task::Poll::Ready(Ok(10))), "case {case}");
+        }
     }
 
     /// STATEMENT: The blocked sender queue drops ids of closed streams and is cleared when
