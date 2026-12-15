@@ -1,6 +1,6 @@
 # Changes
 
-## [4.7.3] - 2026-12-15
+## [4.8.0] - 2026-12-16
 
 * Drop a pending publish handler once the connection is closed, even if the
   dispatcher has not failed the stream yet. Before, a close raced with the
@@ -57,6 +57,19 @@
   window to the configured size, so with `set_initial_window_size()` above
   65,535 the peer could send almost twice the configured window, and a window
   above 1,073,774,591 overflowed and reset the stream
+
+* Deduct the final DATA frame of a stream from the send windows before closing
+  the stream. Before, when the peer had already ended its side, closing passed
+  the capacity used by that frame to queued streams, so a woken stream found no
+  capacity and moved to the back of the queue
+
+* Reserve the connection send capacity claimed by a stream woken from the send
+  queue until the stream runs, `available_send_capacity()` of other streams no
+  longer includes it. Before, a stream that was not queued could send it first,
+  and the woken stream moved to the back of the queue, so new streams could
+  hold queued ones back. A queued stream whose capacity timeout expires while
+  all capacity is claimed revokes the claims and claims the capacity, since a
+  stream that stopped polling `poll_send_capacity()` keeps its claim
 
 ## [4.7.2] - 2026-12-07
 

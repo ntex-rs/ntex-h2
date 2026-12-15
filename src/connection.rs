@@ -372,6 +372,12 @@ impl Connection {
         self.0.release_claim(claim);
     }
 
+    /// Revokes the connection send capacity claimed by streams, and counts
+    /// `claim` of it as claimed by the caller.
+    pub(crate) fn revoke_claims(&self, claim: WindowSize) {
+        self.0.revoke_claims(claim);
+    }
+
     pub(crate) fn remote_window_size(&self) -> i32 {
         self.0.remote_window_sz.get()
     }
@@ -764,6 +770,13 @@ impl ConnectionState {
     fn release_claim(&self, claim: WindowSize) {
         // claims are dropped with the streams on connection failure
         self.claimed.set(self.claimed.get().saturating_sub(claim));
+    }
+
+    fn revoke_claims(&self, claim: WindowSize) {
+        for stream in self.streams.borrow().values() {
+            stream.take_claim();
+        }
+        self.claimed.set(claim);
     }
 
     fn drop_stream(&self, id: StreamId) {
@@ -4310,14 +4323,16 @@ mod tests {
         ));
     }
 
-    /// STATEMENT: The capacity timeout wakes a queued sender instead of resetting it while
-    /// connection capacity is available.
+    /// STATEMENT: The capacity timeout of a queued sender revokes the connection capacity
+    /// claimed by a woken sender that did not run, and claims it for the queued sender.
     ///
     /// HOW:
     /// - Block two senders with a capacity timeout and open the connection window for the
     ///   first one, which never runs and keeps its claim.
-    /// - Expire the second sender's timer and verify it is woken, not reset, and gets
-    ///   capacity.
+    /// - Expire the second sender's timer and verify it is woken, not reset, and holds the
+    ///   whole claim.
+    /// - Poll the first sender before the second and verify it waits.
+    /// - Verify the second sender gets the capacity and sends it.
     #[ntex::test]
     async fn test_capacity_timeout_wakes_queued_sender_with_capacity() {
         let s = BlockedSenders::new(2, 10, Seconds(30)).await;
@@ -4327,7 +4342,84 @@ mod tests {
         s.stream(1).capacity_timeout();
         assert_eq!(s.wakes(), [1, 1]);
         assert!(!s.stream(1).is_reset());
+        assert_eq!(s.con().0.claimed.get(), 10);
+        assert_eq!(s.stream(0).available_send_capacity(), 0);
+        assert_eq!(s.stream(1).available_send_capacity(), 10);
+
+        assert!(s.poll(0).is_pending());
         assert!(matches!(s.poll(1), std::task::Poll::Ready(Ok(10))));
+        s.streams[1]
+            .send_payload(Bytes::from(vec![b'x'; 10]), false)
+            .await
+            .unwrap();
+        assert_eq!(s.con().send_window_size(), 0);
+    }
+
+    /// STATEMENT: A sender that is not queued does not take connection capacity claimed by
+    /// a woken queued sender.
+    ///
+    /// HOW:
+    /// - Block two senders, open a third stream, and open the connection window by ten
+    ///   bytes, which wakes the first sender with a claim on all of it.
+    /// - Verify the first sender's available capacity includes its claim, and the third
+    ///   stream's does not.
+    /// - Start sending ten bytes on the third stream before the woken sender runs, and
+    ///   verify the send waits behind the second sender without using the window.
+    /// - Verify the woken sender gets the ten bytes.
+    #[ntex::test]
+    async fn test_unqueued_sender_does_not_take_claimed_capacity() {
+        let s = BlockedSenders::new(2, 10, Seconds::ZERO).await;
+        let (stream, _recv) = s
+            .client
+            .send(Method::POST, "/".into(), HeaderMap::default(), false)
+            .await
+            .unwrap();
+        s.connection_update(10);
+        assert_eq!(s.wakes(), [1, 0]);
+        assert_eq!(s.stream(0).available_send_capacity(), 10);
+        assert_eq!(stream.stream().available_send_capacity(), 0);
+
+        let mut send = Box::pin(stream.send_payload(Bytes::from(vec![b'x'; 10]), false));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(s.con().send_window_size(), 10);
+        assert_eq!(
+            *s.con().0.blocked.borrow(),
+            [s.stream(1).id(), stream.stream().id()]
+        );
+
+        assert!(matches!(s.poll(0), std::task::Poll::Ready(Ok(10))));
+    }
+
+    /// STATEMENT: A sender that closes its stream with the final data frame passes on only
+    /// the connection capacity left after that frame.
+    ///
+    /// HOW:
+    /// - Block three senders with ten-byte stream windows, end the peer's side of the first
+    ///   stream, and open the connection window by 15 bytes, which wakes the first two
+    ///   senders.
+    /// - Send the first stream's final ten bytes, which closes and drops the stream.
+    /// - Verify the third sender is not woken and stays queued, and the five bytes left are
+    ///   claimed by the second sender only.
+    #[ntex::test]
+    async fn test_final_data_frame_passes_capacity_left() {
+        let s = BlockedSenders::new(3, 10, Seconds::ZERO).await;
+        // HEADERS, END_STREAM | END_HEADERS, `:status: 200`
+        s.srv.write([0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88]);
+        sleep(Millis(50)).await;
+        s.connection_update(15);
+        assert_eq!(s.wakes(), [1, 1, 0]);
+
+        s.streams[0]
+            .send_payload(Bytes::from(vec![b'x'; 10]), true)
+            .await
+            .unwrap();
+        assert!(!s.con().0.streams.borrow().contains_key(&s.stream(0).id()));
+        assert_eq!(s.wakes(), [1, 1, 0]);
+        assert_eq!(*s.con().0.blocked.borrow(), [s.stream(2).id()]);
+        assert_eq!(s.con().send_window_size(), 5);
+        assert_eq!(s.con().0.claimed.get(), 5);
+        assert!(matches!(s.poll(1), std::task::Poll::Ready(Ok(5))));
     }
 
     /// STATEMENT: I/O write backpressure pauses payload sending despite large peer windows,
