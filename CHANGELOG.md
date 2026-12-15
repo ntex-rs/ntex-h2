@@ -84,6 +84,12 @@
   `set_initial_window_size()` below 65,535, the stream was reset with
   `FLOW_CONTROL_ERROR` instead of ending
 
+* Do not send a stream `WINDOW_UPDATE` for the padding of a DATA frame with
+  END_STREAM, or for a DATA frame rejected by the stream, such as one that
+  exceeds `content-length`. The connection window is still released. Before,
+  the released capacity could cross the update threshold before the stream
+  closed or was reset, so the peer got a useless stream `WINDOW_UPDATE`
+
 ## [4.7.2] - 2026-12-07
 
 * Speed up HPACK encoding when a field such as `x-request-id` has many different
