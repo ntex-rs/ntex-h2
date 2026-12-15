@@ -207,6 +207,10 @@ impl ServiceConfig {
     #[must_use]
     /// Sets the maximum number of continuation frames for one header block.
     ///
+    /// Exceeding it is a connection error. Zero rejects any continuation frame,
+    /// `usize::MAX` removes the count limit. The block size is still limited by
+    /// the maximum header list size.
+    ///
     /// The default is 5.
     pub fn set_max_header_continuation_frames(mut self, max: usize) -> Self {
         self.max_header_continuations = max;

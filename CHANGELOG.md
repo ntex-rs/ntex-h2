@@ -34,6 +34,13 @@
   empty value counted as 0 and only the first of repeated fields was checked,
   so the others could reach the application
 
+* A maximum of 0 continuation frames, set with
+  `set_max_header_continuation_frames()` or
+  `Codec::set_max_header_continuations()`, now rejects any CONTINUATION frame,
+  as documented; use `usize::MAX` for no count limit. Before, 0 turned the
+  count off, so a peer could send empty CONTINUATION frames without end,
+  because they do not grow the header block
+
 ## [4.7.2] - 2026-12-07
 
 * Speed up HPACK encoding when a field such as `x-request-id` has many different
