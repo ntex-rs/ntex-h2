@@ -801,6 +801,29 @@ impl ntex::service::ServiceFactory<(), Message> for NotReadyFactory {
     }
 }
 
+/// Frames received until the connection is closed.
+async fn frames_until_close(io: &Io, codec: &Codec) -> Vec<Frame> {
+    timeout(Millis(3_000), async {
+        let mut frames = Vec::new();
+        while let Ok(Some(frm)) = io.recv(codec).await {
+            frames.push(frm);
+        }
+        frames
+    })
+    .await
+    .expect("connection is not closed")
+}
+
+fn goaway_reasons(frames: &[Frame]) -> Vec<Reason> {
+    frames
+        .iter()
+        .filter_map(|frm| match frm {
+            Frame::GoAway(frm) => Some(frm.reason()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// STATEMENT: A publish-service readiness failure reaches the control service, whose failure
 /// stops the server.
 ///
@@ -935,13 +958,14 @@ async fn error_after_goaway() {
     peer.stopped().await;
 }
 
-/// STATEMENT: When publish and control readiness both fail, the server returns the
-/// control-service error.
+/// STATEMENT: When publish and control readiness both fail, the server sends one `GoAway`
+/// with `INTERNAL_ERROR` and returns the control-service error.
 ///
 /// HOW:
 /// - Start a server using `NotReadyFactory` and `NotReadyControl`.
-/// - Send the connection preface and settings, then assert the server returns
-///   `ServerError::Service("control not ready")`.
+/// - Send the connection preface and settings, then read frames until the connection closes
+///   and assert the only `GoAway` uses `Reason::INTERNAL_ERROR`.
+/// - Assert the server returns `ServerError::Service("control not ready")`.
 #[ntex::test]
 async fn publish_and_control_not_ready() {
     let (cli, srv) = IoTest::create();
@@ -962,6 +986,61 @@ async fn publish_and_control_not_ready() {
     let _ = io.with_write_src(|dst| dst.extend_from_slice(PREFACE));
     io.send(frame::Settings::default().into(), &codec).await.unwrap();
 
+    let frames = frames_until_close(&io, &codec).await;
+    assert_eq!(goaway_reasons(&frames), [Reason::INTERNAL_ERROR], "{frames:?}");
+    let res = timeout(Millis(3_000), rx)
+        .await
+        .expect("server did not stop")
+        .unwrap();
+    assert!(
+        matches!(res, Err(server::ServerError::Service("control not ready"))),
+        "{res:?}"
+    );
+}
+
+/// STATEMENT: A control-service readiness failure stops the server even when the publish
+/// service is ready, without serving requests.
+///
+/// HOW:
+/// - Start a server with a publish service that answers every request and `NotReadyControl`.
+/// - Send the connection preface, settings, and a request, then read frames until the
+///   connection closes.
+/// - Assert the request gets no response, the only `GoAway` uses `Reason::INTERNAL_ERROR`, and
+///   the server returns `ServerError::Service("control not ready")`.
+#[ntex::test]
+async fn control_not_ready() {
+    let (cli, srv) = IoTest::create();
+    cli.remote_buffer_cap(1024 * 1024);
+    srv.remote_buffer_cap(1024 * 1024);
+
+    let (tx, rx) = oneshot::channel();
+    ntex::rt::spawn(async move {
+        let res = server::Server::new(async |msg: Message| {
+            if let MessageKind::Headers { .. } = msg.kind {
+                msg.stream()
+                    .send_response(StatusCode::OK, HeaderMap::new(), true)
+                    .unwrap();
+            }
+            Ok::<_, &'static str>(())
+        })
+        .control(NotReadyControl)
+        .run(Io::new(srv, SharedCfg::default()))
+        .await;
+        let _ = tx.send(res);
+    });
+
+    let io = Io::new(cli, SharedCfg::default());
+    let codec = Codec::default();
+    let _ = io.with_write_src(|dst| dst.extend_from_slice(PREFACE));
+    let _ = io.send(frame::Settings::default().into(), &codec).await;
+    let _ = io.send(request(1, "/", true), &codec).await;
+
+    let frames = frames_until_close(&io, &codec).await;
+    assert!(
+        !frames.iter().any(|frm| matches!(frm, Frame::Headers(_))),
+        "{frames:?}"
+    );
+    assert_eq!(goaway_reasons(&frames), [Reason::INTERNAL_ERROR], "{frames:?}");
     let res = timeout(Millis(3_000), rx)
         .await
         .expect("server did not stop")
