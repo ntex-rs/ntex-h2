@@ -41,6 +41,16 @@
   count off, so a peer could send empty CONTINUATION frames without end,
   because they do not grow the header block
 
+* Treat an invalid HEADERS frame on a client stream that is not open yet as a
+  connection error, without a reset of the idle stream (RFC 9113 §5.1, §6.4).
+  Ignore invalid HEADERS for a stream the server already reset, like valid
+  ones (RFC 9113 §5.1). Keep a stream that is reset on its first HEADERS
+  frame, or refused, for late frames only if that frame has no END_STREAM.
+  After END_STREAM, later HEADERS are a connection error and DATA gets a
+  `STREAM_CLOSED` reset (RFC 9113 §5.1). Before, the client reset the idle
+  stream, invalid trailers after a reset closed the connection, and any later
+  frame on such a stream was ignored, even after END_STREAM
+
 * Refill a stream receive window only up to the default 65,535 bytes until the
   peer acknowledges the local settings, since the acknowledgment grants the
   configured increase. Before, consuming data on such a stream refilled its

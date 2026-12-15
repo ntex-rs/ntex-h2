@@ -1145,6 +1145,8 @@ async fn test_invalid_settings_reason() {
 /// HOW:
 /// - Keep one request open, open excess streams, and assert `Reason::REFUSED_STREAM` resets
 ///   even when data follows a refused stream.
+/// - Open an excess stream with `END_STREAM` and assert later data on it gets
+///   `Reason::STREAM_CLOSED`.
 /// - Send a `Ping` and verify its acknowledgement shows the connection remains usable.
 /// - Continue opening excess streams until `GoAway` reports `Reason::ENHANCE_YOUR_CALM` and the
 ///   rapid-reset diagnostic, then verify EOF.
@@ -1188,13 +1190,21 @@ async fn test_refuse_on_overflow() {
         .await
         .unwrap();
 
+    // a peer that ended the stream can not send more data on it,
+    // the reset comes before the ping acknowledgment
     let mut id = id.next_id().unwrap();
-    let hdrs = frame::Headers::new(id, pseudo.clone(), HeaderMap::new(), false);
-    io.send(hdrs.clone().into(), &codec).await.unwrap();
+    let hdrs = frame::Headers::new(id, pseudo.clone(), HeaderMap::new(), true);
+    io.send(hdrs.into(), &codec).await.unwrap();
     let res = get_reset(io.recv(&codec).await.unwrap().unwrap());
     assert_eq!(res.reason(), Reason::REFUSED_STREAM);
-
+    io.send(frame::Data::new(id, Bytes::from_static(b"data")).into(), &codec)
+        .await
+        .unwrap();
     io.send(frame::Ping::new([1; 8]).into(), &codec).await.unwrap();
+    let res = get_reset(io.recv(&codec).await.unwrap().unwrap());
+    assert_eq!(res.stream_id(), id);
+    assert_eq!(res.reason(), Reason::STREAM_CLOSED);
+
     match io.recv(&codec).await.unwrap().unwrap() {
         frame::Frame::Ping(ping) => assert!(ping.is_ack()),
         frm => panic!("unexpected frame: {frm:?}"),

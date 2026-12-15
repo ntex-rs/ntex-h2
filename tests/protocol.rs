@@ -85,6 +85,13 @@ impl Peer {
         }
     }
 
+    async fn reset(&self) -> frame::Reset {
+        match self.recv().await {
+            Some(Frame::Reset(frm)) => frm,
+            frm => panic!("expected RST_STREAM: {frm:?}"),
+        }
+    }
+
     async fn ping(&self) {
         self.send(frame::Ping::new(*b"pingpong")).await;
         match self.recv().await {
@@ -230,6 +237,54 @@ async fn invalid_headers_frame() {
     assert_eq!(frm.last_stream_id(), 1);
     assert!(peer.event().await.contains("InvalidStreamId"));
     peer.stopped().await;
+}
+
+/// STATEMENT: Headers for a stream the server reset are ignored, even if invalid, only while the
+/// peer has not ended the stream.
+///
+/// HOW:
+/// - Send self-dependent headers without `END_STREAM` for stream 1 and assert a `Reset` with
+///   `Reason::PROTOCOL_ERROR`.
+/// - Send self-dependent headers with `END_STREAM` for stream 1 as late trailers; confirm a ping
+///   still succeeds.
+/// - Send a request without `:path` and with `END_STREAM` for stream 3 and assert a `Reset`.
+/// - Send self-dependent headers with `END_STREAM` for stream 5, completed by a `CONTINUATION`
+///   frame, and assert a `Reset`; assert data for stream 5 gets a `Reset` with
+///   `Reason::STREAM_CLOSED`.
+/// - Repeat stream 3 with a valid request and assert `GoAway` has `Reason::PROTOCOL_ERROR` and
+///   last stream ID 5.
+#[ntex::test]
+async fn headers_for_reset_stream() {
+    let peer = start_default().await;
+
+    let mut frm = self_dependent_headers(1);
+    frm[4] &= !END_STREAM;
+    peer.write(&frm);
+    let rst = peer.reset().await;
+    assert_eq!(rst.stream_id(), 1);
+    assert_eq!(rst.reason(), Reason::PROTOCOL_ERROR);
+    peer.write(&self_dependent_headers(1));
+    peer.ping().await;
+
+    peer.write(&raw_frame(1, END_HEADERS | END_STREAM, 3, &REQUEST[..2]));
+    assert_eq!(peer.reset().await.stream_id(), 3);
+
+    let mut frm = self_dependent_headers(5);
+    frm[4] &= !END_HEADERS;
+    peer.write(&frm);
+    peer.write(&raw_frame(9, END_HEADERS, 5, &[]));
+    let rst = peer.reset().await;
+    assert_eq!(rst.stream_id(), 5);
+    assert_eq!(rst.reason(), Reason::PROTOCOL_ERROR);
+    peer.write(&raw_frame(0, 0, 5, b"data"));
+    let rst = peer.reset().await;
+    assert_eq!(rst.stream_id(), 5);
+    assert_eq!(rst.reason(), Reason::STREAM_CLOSED);
+
+    peer.send(request(3, "/", true)).await;
+    let frm = peer.goaway().await;
+    assert_eq!(frm.reason(), Reason::PROTOCOL_ERROR);
+    assert_eq!(frm.last_stream_id(), 5);
 }
 
 /// STATEMENT: Headers using an older stream ID cause a connection error.
@@ -573,6 +628,83 @@ async fn client_invalid_headers_for_server_stream() {
         _ => None,
     });
     assert_eq!(goaway.unwrap().reason(), Reason::PROTOCOL_ERROR);
+}
+
+/// STATEMENT: A client rejects invalid headers for a stream it has not opened with a connection
+/// error, without resetting the idle stream.
+///
+/// HOW:
+/// - Start an in-memory client, open stream 1, and send self-dependent headers for stream 3.
+/// - Wait for the client to close, decode its output, assert it has no `Reset` and `GoAway` has
+///   `Reason::PROTOCOL_ERROR`.
+#[ntex::test]
+async fn client_invalid_headers_for_idle_stream() {
+    let (client, srv) = simple_client();
+    let (_snd, _rcv) = client
+        .send(Method::GET, "/".into(), HeaderMap::new(), true)
+        .await
+        .unwrap();
+
+    srv.write(self_dependent_headers(3));
+    timeout(Millis(1_000), async {
+        while !client.is_closed() {
+            sleep(Millis(10)).await;
+        }
+    })
+    .await
+    .expect("client is not closed");
+
+    let frames = client_output(&srv);
+    assert!(
+        !frames.iter().any(|frm| matches!(frm, Frame::Reset(_))),
+        "{frames:?}"
+    );
+    let goaway = frames.into_iter().find_map(|frm| match frm {
+        Frame::GoAway(frm) => Some(frm),
+        _ => None,
+    });
+    assert_eq!(goaway.unwrap().reason(), Reason::PROTOCOL_ERROR);
+}
+
+/// STATEMENT: A client resets a closed stream that receives invalid headers with `END_STREAM`
+/// and resets it again for later data.
+///
+/// HOW:
+/// - Start an in-memory client and complete stream 1 with an ending response.
+/// - Send self-dependent headers with `END_STREAM` for stream 1, then data for stream 1.
+/// - Assert the client stays open, decode its output, and assert resets for stream 1 with
+///   `Reason::PROTOCOL_ERROR` and then `Reason::STREAM_CLOSED`.
+#[ntex::test]
+async fn client_invalid_headers_for_closed_stream() {
+    let (client, srv) = simple_client();
+    let (snd, rcv) = client
+        .send(Method::GET, "/".into(), HeaderMap::new(), true)
+        .await
+        .unwrap();
+    srv.write(raw_frame(1, END_HEADERS | END_STREAM, 1, &[0x88]));
+    assert!(rcv.recv().await.is_some());
+    drop((snd, rcv));
+    sleep(Millis(50)).await;
+
+    srv.write(self_dependent_headers(1));
+    srv.write(raw_frame(0, 0, 1, b"data"));
+    sleep(Millis(50)).await;
+    assert!(!client.is_closed());
+
+    let resets: Vec<_> = client_output(&srv)
+        .into_iter()
+        .filter_map(|frm| match frm {
+            Frame::Reset(rst) => Some((rst.stream_id(), rst.reason())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resets,
+        [
+            (StreamId::CLIENT, Reason::PROTOCOL_ERROR),
+            (StreamId::CLIENT, Reason::STREAM_CLOSED)
+        ]
+    );
 }
 
 /// STATEMENT: A client does not open new streams after receiving `GoAway`.

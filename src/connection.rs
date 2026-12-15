@@ -833,6 +833,16 @@ impl ConnectionState {
     }
 }
 
+/// HEADERS for a stream that is not tracked by the connection.
+enum UntrackedHeaders {
+    /// The stream is reset, the frame is ignored
+    Ignore,
+    /// A closed stream opened by the client itself
+    Closed,
+    /// A new stream opened by the peer
+    New,
+}
+
 impl RecvHalfConnection {
     pub(crate) fn tag(&self) -> &'static str {
         self.0.io.tag()
@@ -870,18 +880,8 @@ impl RecvHalfConnection {
 
     pub(crate) fn recv_headers(&self, frm: Headers) -> Result<Option<(StreamRef, Message)>, EitherError> {
         let id = frm.stream_id();
-        let is_server = self.0.flags.get().contains(ConnectionFlags::SERVER);
 
-        // 1. Check if ID parity is correct, a server can open streams only
-        // with PUSH_PROMISE, push is never enabled (RFC 9113 §5.1.1, §8.4)
-        if !id.is_client_initiated() {
-            return Err(Either::Left(Error::new(
-                ConnectionError::InvalidStreamId("Invalid id in received headers frame"),
-                self.service(),
-            )));
-        }
-
-        // 2. CORRECTION: Check logic priority
+        // 1. CORRECTION: Check logic priority
         // First we check if it's an ALREADY EXISTING stream.
         // If the stream exists (is OPEN or HALF_CLOSED), we accept the frame regardless of the last_id.
         // This allows intermediate trailers and headers.
@@ -892,47 +892,20 @@ impl RecvHalfConnection {
             }
         }
 
-        // a stream opened by the client itself, it is closed or idle,
-        // `last_id` tracks streams opened by the peer only
-        if !is_server && id.is_client_initiated() {
-            if id >= self.0.next_stream_id.get() && self.0.err_unknown_streams() {
-                return Err(Either::Left(Error::new(
-                    ConnectionError::InvalidStreamId(
-                        "Invalid id in received headers frame (idle stream)",
-                    ),
-                    self.service(),
-                )));
-            }
-            // frames sent before the peer saw the reset are ignored (RFC 9113 §5.1)
-            if !self.0.local_pending_reset.is_pending(id) {
+        // 2. The stream does NOT exist on our map, it is reset, closed or new
+        match self.untracked_headers(id).map_err(Either::Left)? {
+            UntrackedHeaders::Ignore => return Ok(None),
+            UntrackedHeaders::Closed => {
                 self.encode(frame::Reset::new(id, frame::Reason::STREAM_CLOSED));
+                return Ok(None);
             }
-            return Ok(None);
+            UntrackedHeaders::New => {}
         }
 
-        // 3. Validation of RFC 5.1.1 for NEW streams
-        // If we've arrived here, the stream does NOT exist on our map.
-        // Therefore, it must be a newly created stream. The ID must be higher than the last one viewed.
-        let last_id = self.0.last_id.get();
-        if last_id >= id && self.0.local_pending_reset.is_pending(id) {
-            // the stream is reset already, trailers sent before the peer
-            // saw the reset must be ignored (RFC 9113 §5.1)
-            return Ok(None);
-        }
-        if last_id >= id {
-            // If the ID is old and the stream was not found above, it's an error (Stream Closed or ID Reuse).
-            return Err(Either::Left(Error::new(
-                ConnectionError::InvalidStreamId(
-                    "Invalid id in received headers frame (stream closed or ID reused)",
-                ),
-                self.service(),
-            )));
-        }
-
-        // 4. Update last_id (Valid new stream)
+        // 3. Update last_id (Valid new stream)
         self.0.last_id.set(id);
 
-        // 5. New Stream Validation Logic (Disconnect, Max Concurrency, Pseudo Headers)
+        // 4. New Stream Validation Logic (Disconnect, Max Concurrency, Pseudo Headers)
 
         // Refuse all new streams if connection is preparing for disconnect,
         // the peer might not know yet, so refusals are not counted
@@ -943,9 +916,7 @@ impl RecvHalfConnection {
             .contains(ConnectionFlags::DISCONNECT_WHEN_READY)
         {
             self.encode(frame::Reset::new(id, frame::Reason::REFUSED_STREAM));
-            if self.0.err_unknown_streams() {
-                self.0.local_pending_reset.add(id, &self.0.local_config);
-            }
+            self.retain_reset(id, frm.is_end_stream());
             return Ok(None);
         }
 
@@ -956,7 +927,7 @@ impl RecvHalfConnection {
         {
             log::debug!("{}: refusing {id:?}, max concurrent streams {max}", self.tag());
             self.0.streams_count.set(self.0.streams_count.get() + 1);
-            return self.reset_unknown_stream(id, frame::Reason::REFUSED_STREAM);
+            return self.reset_unknown_stream(id, frame::Reason::REFUSED_STREAM, frm.is_end_stream());
         }
 
         // Pseudo-headers validation, a malformed request is
@@ -989,7 +960,7 @@ impl RecvHalfConnection {
         if let Some(err) = err {
             log::debug!("{}: malformed request on {id:?}: {err}", self.tag());
             self.0.streams_count.set(self.0.streams_count.get() + 1);
-            self.reset_unknown_stream(id, err.reason())
+            self.reset_unknown_stream(id, err.reason(), frm.is_end_stream())
         } else {
             // Create the new stream
             let stream = StreamRef::new(id, true, Connection(self.0.clone()));
@@ -1022,8 +993,9 @@ impl RecvHalfConnection {
 
         // PRIORITY can be sent for any stream, but RST_STREAM must not be
         // sent for an idle stream (RFC 9113 §6.4), so an invalid PRIORITY
-        // for an untracked stream is a connection error
-        if frm.kind() == frame::Kind::Priority {
+        // for an untracked stream is a connection error. Only HEADERS and
+        // PRIORITY frames are invalid for their stream only.
+        if frm.kind() != frame::Kind::Headers {
             return Err(Either::Left(Error::new(
                 ConnectionError::Decoder(frm.error()),
                 self.service(),
@@ -1031,32 +1003,44 @@ impl RecvHalfConnection {
         }
 
         // an invalid HEADERS frame still opens and closes the stream
-        if frm.kind() == frame::Kind::Headers {
-            if !id.is_client_initiated() {
-                return Err(Either::Left(Error::new(
-                    ConnectionError::InvalidStreamId("Invalid id in received headers frame"),
-                    self.service(),
-                )));
+        match self.untracked_headers(id).map_err(Either::Left)? {
+            UntrackedHeaders::Ignore => Ok(None),
+            UntrackedHeaders::Closed => self.reset_unknown_stream(id, err.reason(), frm.is_end_stream()),
+            UntrackedHeaders::New => {
+                self.0.last_id.set(id);
+                self.0.streams_count.set(self.0.streams_count.get() + 1);
+                self.reset_unknown_stream(id, err.reason(), frm.is_end_stream())
             }
-            // `last_id` tracks streams opened by the peer only
-            if !self.0.flags.get().contains(ConnectionFlags::SERVER) {
-                if self.0.local_pending_reset.is_pending(id) {
-                    return Ok(None);
-                }
-                return self.reset_unknown_stream(id, err.reason());
-            }
-            if self.0.last_id.get() >= id {
-                return Err(Either::Left(Error::new(
-                    ConnectionError::InvalidStreamId(
-                        "Invalid id in received headers frame (stream closed or ID reused)",
-                    ),
-                    self.service(),
-                )));
-            }
-            self.0.last_id.set(id);
-            self.0.streams_count.set(self.0.streams_count.get() + 1);
         }
-        self.reset_unknown_stream(id, err.reason())
+    }
+
+    /// Checks HEADERS for a stream that is not tracked by the connection.
+    fn untracked_headers(&self, id: StreamId) -> Result<UntrackedHeaders, Error<ConnectionError>> {
+        let err = |msg| Err(Error::new(ConnectionError::InvalidStreamId(msg), self.service()));
+
+        // a server can open streams only with PUSH_PROMISE, push is never
+        // enabled (RFC 9113 §5.1.1, §8.4)
+        if !id.is_client_initiated() {
+            return err("Invalid id in received headers frame");
+        }
+
+        // `last_id` tracks streams opened by the peer only
+        if self.0.flags.get().contains(ConnectionFlags::SERVER) {
+            if self.0.last_id.get() < id {
+                Ok(UntrackedHeaders::New)
+            } else if self.0.local_pending_reset.is_pending(id) {
+                // frames sent before the peer saw the reset are ignored (RFC 9113 §5.1)
+                Ok(UntrackedHeaders::Ignore)
+            } else {
+                err("Invalid id in received headers frame (stream closed or ID reused)")
+            }
+        } else if id >= self.0.next_stream_id.get() && self.0.err_unknown_streams() {
+            err("Invalid id in received headers frame (idle stream)")
+        } else if self.0.local_pending_reset.is_pending(id) {
+            Ok(UntrackedHeaders::Ignore)
+        } else {
+            Ok(UntrackedHeaders::Closed)
+        }
     }
 
     /// Resets a stream that is not tracked by the connection.
@@ -1064,15 +1048,21 @@ impl RecvHalfConnection {
         &self,
         id: StreamId,
         reason: frame::Reason,
+        end_stream: bool,
     ) -> Result<Option<(StreamRef, Message)>, EitherError> {
         self.update_rst_count().map_err(Either::Left)?;
         self.encode(frame::Reset::new(id, reason));
+        self.retain_reset(id, end_stream);
+        Ok(None)
+    }
 
-        // the peer can still send frames for the stream before it sees the reset
-        if self.0.err_unknown_streams() {
+    /// Retains a reset stream unless the peer closed its side, the peer can
+    /// still send frames before it sees the reset, frames after the peer
+    /// closed the stream are an error (RFC 9113 §5.1)
+    fn retain_reset(&self, id: StreamId, end_stream: bool) {
+        if !end_stream && self.0.err_unknown_streams() {
             self.0.local_pending_reset.add(id, &self.0.local_config);
         }
-        Ok(None)
     }
 
     pub(crate) fn recv_data(
@@ -2896,6 +2886,8 @@ mod tests {
     ///   `Reason::NO_ERROR` names that stream.
     /// - Open 32 later streams, verify each receives `Reason::REFUSED_STREAM`, and send late
     ///   data for each refused stream.
+    /// - Open a stream with `END_STREAM`, verify it is refused, and verify later data on it
+    ///   receives `Reason::STREAM_CLOSED`.
     /// - Send a `Ping` and verify its acknowledgment still arrives.
     #[ntex::test]
     async fn test_shutdown_refuses_new_streams() {
@@ -2966,7 +2958,24 @@ mod tests {
                 .unwrap();
         }
 
+        // a peer that ended the stream can not send more data on it,
+        // the reset comes before the ping acknowledgment
+        id = id.next_id().unwrap();
+        let hdrs = frame::Headers::new(id, pseudo.clone(), HeaderMap::new(), true);
+        io.send(hdrs.into(), &codec).await.unwrap();
+        assert_eq!(
+            io.recv(&codec).await.unwrap().unwrap(),
+            frame::Frame::Reset(frame::Reset::new(id, Reason::REFUSED_STREAM))
+        );
+        io.send(frame::Data::new(id, Bytes::from_static(b"data")).into(), &codec)
+            .await
+            .unwrap();
         io.send(frame::Ping::new([1; 8]).into(), &codec).await.unwrap();
+        assert_eq!(
+            io.recv(&codec).await.unwrap().unwrap(),
+            frame::Frame::Reset(frame::Reset::new(id, Reason::STREAM_CLOSED))
+        );
+
         match io.recv(&codec).await.unwrap().unwrap() {
             frame::Frame::Ping(ping) => assert!(ping.is_ack()),
             frm => panic!("unexpected frame: {frm:?}"),
