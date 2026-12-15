@@ -602,10 +602,14 @@ impl StreamRef {
                 let (pseudo, headers) = hdrs.into_parts();
 
                 if self.0.content_length.get() != ContentLength::Head
-                    && let Some(content_length) = headers.get(CONTENT_LENGTH)
+                    && let mut lengths = headers.get_all(CONTENT_LENGTH)
+                    && let Some(content_length) = lengths.next()
                 {
-                    let Some(v) = parse_u64(content_length.as_bytes()) else {
-                        proto_err!(stream: "could not parse content-length; stream={:?}", self.0.id);
+                    // repeated fields must have the same value (RFC 9110 §8.6)
+                    let Some(v) = parse_u64(content_length.as_bytes())
+                        .filter(|v| lengths.all(|l| parse_u64(l.as_bytes()) == Some(*v)))
+                    else {
+                        proto_err!(stream: "invalid content-length; stream={:?}", self.0.id);
                         return Err(Error::new(StreamError::InvalidContentLength, self.service()));
                     };
                     // a `304` response describes the omitted body (RFC 9110 §8.6),
@@ -1379,8 +1383,8 @@ impl fmt::Debug for StreamState {
 }
 
 pub(super) fn parse_u64(src: &[u8]) -> Option<u64> {
-    if src.len() > 19 {
-        // At danger for overflow...
+    // a value has at least one digit (RFC 9110 §8.6), more than 19 can overflow
+    if src.is_empty() || src.len() > 19 {
         None
     } else {
         let mut ret = 0;

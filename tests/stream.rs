@@ -168,6 +168,9 @@ async fn response_with_request_pseudo_headers() {
 ///   `StreamError::WrongPayloadLength` for each.
 /// - Send exactly three bytes over two data frames and assert headers, body data, final data,
 ///   and an open client connection.
+/// - Send an empty length and repeated lengths `3` and `4`; assert
+///   `StreamError::InvalidContentLength` for each. Send repeated lengths `3` and `03` with
+///   three bytes and assert the response is received.
 #[ntex::test]
 async fn response_content_length() {
     // not a number
@@ -212,6 +215,30 @@ async fn response_content_length() {
     ));
     assert!(matches!(next(&rcv).await, MessageKind::Data(ref d, _) if d == "ab"));
     assert!(matches!(next(&rcv).await, MessageKind::Eof(StreamEof::Data(ref d, _)) if d == "c"));
+
+    // empty value
+    let (_snd, rcv) = request(&client, Method::GET, true).await;
+    srv.response(13, content_length(""), false);
+    assert_eq!(stream_error(&rcv).await, StreamError::InvalidContentLength);
+
+    // repeated fields with different values
+    let mut hdrs = content_length("3");
+    hdrs.append(header::CONTENT_LENGTH, HeaderValue::from_static("4"));
+    let (_snd, rcv) = request(&client, Method::GET, true).await;
+    srv.response(15, hdrs, false);
+    assert_eq!(stream_error(&rcv).await, StreamError::InvalidContentLength);
+
+    // repeated fields with the same decimal value
+    let mut hdrs = content_length("3");
+    hdrs.append(header::CONTENT_LENGTH, HeaderValue::from_static("03"));
+    let (_snd, rcv) = request(&client, Method::GET, true).await;
+    srv.response(17, hdrs, false);
+    srv.data(17, "abc", true);
+    assert!(matches!(
+        next(&rcv).await,
+        MessageKind::Headers { eof: false, .. }
+    ));
+    assert!(matches!(next(&rcv).await, MessageKind::Eof(StreamEof::Data(ref d, _)) if d == "abc"));
     assert!(!client.is_closed());
 }
 

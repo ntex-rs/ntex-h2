@@ -28,6 +28,12 @@
   they are decoded, and visible ASCII values no longer need a separate UTF-8
   check
 
+* Reject a `content-length` that is empty, or repeated with different values,
+  as malformed, with a `PROTOCOL_ERROR` reset of the stream (RFC 9113 §8.1.1,
+  RFC 9110 §8.6). Repeated fields with the same value are accepted. Before, an
+  empty value counted as 0 and only the first of repeated fields was checked,
+  so the others could reach the application
+
 ## [4.7.2] - 2026-12-07
 
 * Speed up HPACK encoding when a field such as `x-request-id` has many different
