@@ -132,7 +132,8 @@ impl ServiceConfig {
     /// unconsumed data buffered for all streams of the connection.
     ///
     /// The connection window starts at 65,535 and can only be increased with
-    /// `WINDOW_UPDATE` frames, smaller values do not shrink it.
+    /// `WINDOW_UPDATE` frames, smaller values do not shrink it. A larger value is
+    /// announced with a `WINDOW_UPDATE` frame when the connection starts.
     ///
     /// The default value is 4 MiB.
     ///

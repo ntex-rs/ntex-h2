@@ -120,12 +120,9 @@ impl Connection {
         let mut recv_window = Window::new(frame::DEFAULT_INITIAL_WINDOW_SIZE);
         let send_window = Window::new(frame::DEFAULT_INITIAL_WINDOW_SIZE);
 
-        // update connection window size
-        if let Some(val) = recv_window.update(
-            0,
-            config.connection_window_sz,
-            config.connection_window_sz_threshold,
-        ) {
+        // open the configured connection window at once, the threshold only
+        // batches the updates for consumed data
+        if let Some(val) = recv_window.update(0, config.connection_window_sz, 0) {
             log::debug!("{}: Sending connection window update to {val:?}", io.tag());
             io.encode(WindowUpdate::new(StreamId::CON, val).into(), &codec)
                 .unwrap();
@@ -3589,6 +3586,49 @@ mod tests {
             }
         }
         size
+    }
+
+    /// STATEMENT: A connection window above the protocol default is opened with one
+    /// `WINDOW_UPDATE` when the connection starts, whatever the update threshold.
+    ///
+    /// HOW:
+    /// - Start a client with connection windows from 65,535 to 100,000 bytes, including sizes
+    ///   whose increase over 65,535 is below the quarter-window update threshold.
+    /// - Decode the frames it sends after the preface.
+    /// - Verify exactly one connection `WINDOW_UPDATE` with the increase over 65,535 is sent,
+    ///   and none for 65,535.
+    #[ntex::test]
+    async fn test_initial_connection_window_update() {
+        use ntex_codec::Decoder;
+
+        for window in [65_535, 65_536, 80_000, 87_378, 87_379, 100_000] {
+            let (io, srv) = ntex::io::testing::IoTest::create();
+            srv.remote_buffer_cap(1024 * 1024);
+            let cfg = SharedCfg::new("CLI")
+                .add(ServiceConfig::new().set_initial_connection_window_size(window))
+                .build();
+            let _client = h2::client::SimpleClient::new(Io::new(io, cfg), false, "localhost".into());
+            sleep(Millis(50)).await;
+
+            let data = srv.read_any();
+            assert!(data.starts_with(&crate::consts::PREFACE), "window: {window}");
+            let mut buf = ntex::util::BytesMut::from(&data[crate::consts::PREFACE_LEN..]);
+            let codec = Codec::default();
+            let mut updates = Vec::new();
+            while let Some(frm) = codec.decode(&mut buf).unwrap() {
+                if let frame::Frame::WindowUpdate(upd) = frm
+                    && upd.stream_id().is_zero()
+                {
+                    updates.push(upd.size_increment());
+                }
+            }
+            let expected = if window > frame::DEFAULT_INITIAL_WINDOW_SIZE {
+                vec![window - frame::DEFAULT_INITIAL_WINDOW_SIZE]
+            } else {
+                vec![]
+            };
+            assert_eq!(updates, expected, "window: {window}");
+        }
     }
 
     /// STATEMENT: Connection receive capacity is replenished only when received data is
