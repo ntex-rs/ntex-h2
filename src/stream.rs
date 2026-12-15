@@ -340,20 +340,15 @@ impl StreamState {
 
         // the peer does not send data to a closed stream
         let mut window = self.recv_window.get();
+        let (max, threshold) = self.recv_window_limits();
         if !self.recv.get().is_closed()
-            && let Some(val) = window.update(
-                size,
-                self.con.config().window_sz,
-                self.con.config().window_sz_threshold,
-            )
+            && let Some(val) = window.update(size, max, threshold)
         {
             #[cfg(feature = "trace")]
             log::trace!(
-                "{}: {:?} capacity decresed below threshold {} increase by {val} ({})",
+                "{}: {:?} capacity decresed below threshold {threshold} increase by {val} ({max})",
                 self.tag(),
                 self.id,
-                self.con.config().window_sz_threshold,
-                self.con.config().window_sz,
             );
             self.recv_window.set(window);
             self.con.encode(WindowUpdate::new(self.id, val));
@@ -361,6 +356,24 @@ impl StreamState {
 
         // connection level recv window
         self.con.data_consumed(consumed);
+    }
+
+    /// Returns the receive window limit and its update threshold.
+    ///
+    /// Until the peer acknowledges local settings, its windows start from the
+    /// default initial window, and the acknowledgment grants the configured
+    /// increase to every open stream. A larger limit before it would grant the
+    /// increase twice.
+    fn recv_window_limits(&self) -> (i32, WindowSize) {
+        let cfg = self.con.config();
+        if self.con.settings_processed() || cfg.window_sz <= frame::DEFAULT_INITIAL_WINDOW_SIZE {
+            (cfg.window_sz, cfg.window_sz_threshold)
+        } else {
+            (
+                frame::DEFAULT_INITIAL_WINDOW_SIZE,
+                frame::DEFAULT_INITIAL_WINDOW_SIZE.cast_unsigned() / 3,
+            )
+        }
     }
 }
 
