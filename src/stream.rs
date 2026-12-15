@@ -1062,15 +1062,14 @@ impl StreamRef {
                                 .map_err(|_| OperationError::Disconnected)
                                 .into_error()?;
 
+                            // update send windows before closing, a closed stream passes
+                            // the connection capacity left to queued streams
+                            self.0.send_window.set(self.0.send_window.get().dec(size as u32));
+                            self.0.con.consume_send_window(size as u32);
+
                             if eof && empty {
                                 self.0.state_send_close(None);
                             }
-
-                            // update send window
-                            self.0.send_window.set(self.0.send_window.get().dec(size as u32));
-
-                            // update connection send window
-                            self.0.con.consume_send_window(size as u32);
 
                             if empty {
                                 return Ok(());
@@ -1135,10 +1134,15 @@ impl StreamRef {
     }
 
     /// Returns the currently available stream and connection send capacity.
+    ///
+    /// Connection capacity claimed by other streams that were woken to send
+    /// is not available until they run.
     pub fn available_send_capacity(&self) -> WindowSize {
+        // the stream's own claim is available to it
+        let con = self.0.con.unclaimed_send_window() + self.0.claim.get();
         cmp::min(
             self.0.send_window.get().window_size(),
-            self.0.con.send_window_size(),
+            cmp::min(con, self.0.con.send_window_size()),
         )
     }
 
@@ -1169,6 +1173,21 @@ impl StreamRef {
 
         // capacity is available but the sender was not woken
         if self.available_send_capacity() > 0 {
+            self.0.send_cap.wake();
+            return;
+        }
+
+        // the capacity is claimed by streams woken while the sender waited,
+        // claims reserve capacity only until their streams run, but a stream
+        // that stopped polling `poll_send_capacity()` keeps its claim, revoke
+        // the claims and claim the capacity for the sender
+        let win = cmp::min(
+            self.0.send_window.get().window_size(),
+            self.0.con.send_window_size(),
+        );
+        if win > 0 {
+            self.0.con.revoke_claims(win);
+            self.0.claim.set(win);
             self.0.send_cap.wake();
             return;
         }
