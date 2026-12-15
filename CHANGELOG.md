@@ -78,6 +78,12 @@
   consumed data that left nothing to reclaim sent a zero increment, and the
   peer reset the stream or closed the connection
 
+* Accept an empty DATA frame with END_STREAM while the stream receive window is
+  negative (RFC 9113 §6.9.1). Before, when the settings acknowledgment shrank
+  the window of a stream with unconsumed data, such as with
+  `set_initial_window_size()` below 65,535, the stream was reset with
+  `FLOW_CONTROL_ERROR` instead of ending
+
 ## [4.7.2] - 2026-12-07
 
 * Speed up HPACK encoding when a field such as `x-request-id` has many different
