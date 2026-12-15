@@ -111,6 +111,12 @@
   window of up to 87,378 bytes the peer could send only 65,535 bytes until up
   to 16 KiB of received data was consumed
 
+* Raise `set_initial_connection_window_size()` values below 65,535 to 65,535,
+  the size the connection window starts with. Before, once the first 65,535
+  bytes were received, the window was replenished only up to the smaller value,
+  and with 0 the connection could receive no more data. Document that
+  `set_initial_window_size(0)` stops the peer from sending body data
+
 ## [4.7.2] - 2026-12-07
 
 * Speed up HPACK encoding when a field such as `x-request-id` has many different
