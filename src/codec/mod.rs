@@ -296,7 +296,13 @@ impl Decoder for Codec {
                         // the hpack state is connection level
                         let error = error.or(load_hpack(&mut frame, &mut bytes, inner)?);
                         if let Some(error) = error {
-                            frame::InvalidFrame::new(kind, frame.stream_id(), error).into()
+                            frame::InvalidFrame::new(
+                                kind,
+                                frame.stream_id(),
+                                error,
+                                frame.is_end_stream(),
+                            )
+                            .into()
                         } else {
                             frame.into()
                         }
@@ -350,7 +356,7 @@ impl Decoder for Codec {
                             // (RFC 9113 §6.3).
                             let id = head.stream_id();
                             proto_err!(stream: "invalid PRIORITY frame; stream={:?}; err={:?}", id, e);
-                            frame::InvalidFrame::new(kind, id, e).into()
+                            frame::InvalidFrame::new(kind, id, e, false).into()
                         }
                         Err(e) => {
                             proto_err!(conn: "failed to load PRIORITY frame; err={:?};", e);
@@ -401,7 +407,9 @@ impl Decoder for Codec {
                         let mut frame = frame::Headers::from_head(partial.stream_id, partial.flags);
                         let error = partial.error.or(load_hpack(&mut frame, &mut buf, inner)?);
                         if let Some(error) = error {
-                            frame::InvalidFrame::new(Kind::Headers, partial.stream_id, error).into()
+                            let end_stream = frame.is_end_stream();
+                            frame::InvalidFrame::new(Kind::Headers, partial.stream_id, error, end_stream)
+                                .into()
                         } else {
                             frame.into()
                         }

@@ -134,14 +134,16 @@ pub struct InvalidFrame {
     kind: Kind,
     stream_id: StreamId,
     error: FrameError,
+    end_stream: bool,
 }
 
 impl InvalidFrame {
-    pub(crate) fn new(kind: Kind, stream_id: StreamId, error: FrameError) -> Self {
+    pub(crate) fn new(kind: Kind, stream_id: StreamId, error: FrameError, end_stream: bool) -> Self {
         InvalidFrame {
             kind,
             stream_id,
             error,
+            end_stream,
         }
     }
 
@@ -158,6 +160,11 @@ impl InvalidFrame {
     /// Returns the reason why the frame is invalid.
     pub fn error(&self) -> FrameError {
         self.error
+    }
+
+    /// Checks if the frame closes the sender's side of the stream.
+    pub(crate) fn is_end_stream(&self) -> bool {
+        self.end_stream
     }
 }
 
