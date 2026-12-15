@@ -533,7 +533,7 @@ impl StreamRef {
     pub(crate) fn send_headers(&self, mut hdrs: Headers) {
         hdrs.set_end_headers();
         if hdrs.is_end_stream() {
-            self.0.state_send_close(None);
+            self.close_send();
         } else {
             self.0.state_send_payload();
         }
@@ -777,11 +777,15 @@ impl StreamRef {
     /// Wakes a sender taken from the connection's blocked queue.
     ///
     /// Returns the connection send capacity claimed by the woken sender, or
-    /// `0` if it no longer waits or its stream window is exhausted.
+    /// `0` if it no longer waits, its send side is closed or its stream
+    /// window is exhausted.
     pub(crate) fn wake_from_queue(&self, budget: WindowSize) -> WindowSize {
         self.0.remove_flag(StreamFlags::QUEUED);
         let win = self.0.send_window.get().window_size();
-        if self.0.flags.get().contains(StreamFlags::WAIT_FOR_CAPACITY) && win > 0 {
+        if self.0.flags.get().contains(StreamFlags::WAIT_FOR_CAPACITY)
+            && !self.0.send.get().is_closed()
+            && win > 0
+        {
             let claim = cmp::min(win, budget);
             self.0.claim.set(self.0.claim.get() + claim);
             self.0.send_cap.wake();
@@ -963,7 +967,7 @@ impl StreamRef {
                 self.0.con.check_header_list_size(&pseudo, headers.map())?;
 
                 if eof {
-                    self.0.state_send_close(None);
+                    self.close_send();
                 } else {
                     self.0.state_send_payload();
                 }
@@ -1043,7 +1047,7 @@ impl StreamRef {
                         if eof {
                             let mut data = Data::new(self.0.id, Bytes::new());
                             data.set_end_stream();
-                            self.0.state_send_close(None);
+                            self.close_send();
 
                             // write to io buffer
                             self.0.con.encode(data);
@@ -1080,7 +1084,7 @@ impl StreamRef {
                             self.0.con.consume_send_window(size as u32);
 
                             if eof && empty {
-                                self.0.state_send_close(None);
+                                self.close_send();
                             }
 
                             if empty {
@@ -1137,7 +1141,7 @@ impl StreamRef {
             let pseudo = PseudoHeaders::default();
             self.0.con.check_header_list_size(&pseudo, map.map())?;
             self.0.con.encode_headers_ref(self.0.id, &pseudo, map, true);
-            self.0.state_send_close(None);
+            self.close_send();
 
             // pass connection capacity left unused after `send_capacity()` to queued streams
             self.0.con.wake_blocked();
@@ -1191,8 +1195,9 @@ impl StreamRef {
 
         // the capacity is claimed by streams woken while the sender waited,
         // claims reserve capacity only until their streams run, but a stream
-        // that stopped polling `poll_send_capacity()` keeps its claim, revoke
-        // the claims and claim the capacity for the sender
+        // that stopped polling `poll_send_capacity()` without
+        // `cancel_send_capacity()` keeps its claim, revoke the claims and
+        // claim the capacity for the sender
         let win = cmp::min(
             self.0.send_window.get().window_size(),
             self.0.con.send_window_size(),
@@ -1241,6 +1246,28 @@ impl StreamRef {
     }
 
     /// Stops waiting for send capacity.
+    ///
+    /// Ends a wait started by [`poll_send_capacity`](Self::poll_send_capacity)
+    /// that the caller abandons: stops the capacity timeout and passes the
+    /// connection send capacity reserved for the stream to other waiting
+    /// streams. Does nothing if the stream does not wait for capacity.
+    /// Dropping a [`send_capacity`](Self::send_capacity) future does the same.
+    pub fn cancel_send_capacity(&self) {
+        if self.0.flags.get().contains(StreamFlags::WAIT_FOR_CAPACITY) {
+            self.cancel_capacity_wait();
+            self.release_claim();
+            self.0.con.wake_blocked();
+        }
+    }
+
+    /// Closes the send side, a closed send side does not wait for capacity
+    /// or keep connection capacity reserved for it.
+    fn close_send(&self) {
+        self.0.state_send_close(None);
+        self.cancel_send_capacity();
+    }
+
+    /// Stops waiting for send capacity.
     fn cancel_capacity_wait(&self) {
         self.0.remove_flag(StreamFlags::WAIT_FOR_CAPACITY);
         self.stop_capacity_timer();
@@ -1249,8 +1276,16 @@ impl StreamRef {
     /// Polls for available send capacity.
     ///
     /// Starts the capacity timeout while capacity is unavailable, see
-    /// [`StreamRef::send_capacity`]. The timeout stays armed if the caller
-    /// stops polling before capacity becomes available.
+    /// [`StreamRef::send_capacity`].
+    ///
+    /// A wake can reserve connection send capacity for the stream, other
+    /// streams cannot use it until the stream polls again, sends data,
+    /// closes its send side or is reset. A caller that stops polling before
+    /// the poll returns `Ready` must call
+    /// [`cancel_send_capacity`](Self::cancel_send_capacity), otherwise the
+    /// capacity timeout stays armed until the stream is woken, and other
+    /// streams wait for the reserved capacity until their own capacity
+    /// timeout, or indefinitely if the timeout is disabled.
     ///
     /// Only one task at a time may wait for capacity or send payload on the
     /// stream, see [`StreamRef`].
@@ -1352,11 +1387,7 @@ impl Drop for CapacityWaiter<'_> {
         // an abandoned wait passes its claim on, after a successful wait the
         // capacity is passed on once the stream sends data, closes its send
         // side or is dropped
-        if self.0.0.flags.get().contains(StreamFlags::WAIT_FOR_CAPACITY) {
-            self.0.cancel_capacity_wait();
-            self.0.release_claim();
-            self.0.0.con.wake_blocked();
-        }
+        self.0.cancel_send_capacity();
     }
 }
 

@@ -4391,6 +4391,95 @@ mod tests {
         assert!(matches!(s.poll(0), std::task::Poll::Ready(Ok(10))));
     }
 
+    /// STATEMENT: `cancel_send_capacity()` passes the connection capacity claimed for a woken
+    /// sender that stopped polling to the next queued sender.
+    ///
+    /// HOW:
+    /// - Block two senders with the capacity timeout disabled, and open the connection window
+    ///   by ten bytes, which wakes the first sender with a claim on all of it.
+    /// - Call `SendStream::cancel_send_capacity()` on the first sender instead of polling it.
+    /// - Verify the second sender is woken, the first sender has no capacity left, and the
+    ///   second sender gets the ten bytes.
+    #[ntex::test]
+    async fn test_cancel_send_capacity_passes_claim() {
+        let s = BlockedSenders::new(2, 10, Seconds::ZERO).await;
+        s.connection_update(10);
+        assert_eq!(s.wakes(), [1, 0]);
+
+        s.streams[0].cancel_send_capacity();
+        assert_eq!(s.wakes(), [1, 1]);
+        assert_eq!(s.stream(0).available_send_capacity(), 0);
+        assert!(matches!(s.poll(1), std::task::Poll::Ready(Ok(10))));
+    }
+
+    /// STATEMENT: `cancel_send_capacity()` stops the capacity timeout of an abandoned wait.
+    ///
+    /// HOW:
+    /// - Block two senders with a one-second capacity timeout on an exhausted connection
+    ///   window, and cancel the first sender's wait.
+    /// - Wait until the second sender, which still waits, is reset by its capacity timeout.
+    /// - Verify the first sender, whose timer would have fired in the same tick, is not reset.
+    #[ntex::test]
+    async fn test_cancel_send_capacity_stops_timeout() {
+        let s = BlockedSenders::new(2, 10, Seconds(1)).await;
+        s.stream(0).cancel_send_capacity();
+
+        for _ in 0..30 {
+            if s.stream(1).is_reset() {
+                break;
+            }
+            sleep(Millis(100)).await;
+        }
+        assert!(s.stream(1).is_reset());
+        assert!(!s.stream(0).is_reset());
+    }
+
+    /// STATEMENT: A woken sender that closes its send side without sending data passes the
+    /// connection capacity claimed for it to the next queued sender.
+    ///
+    /// HOW:
+    /// - For trailers and for an empty final data frame, block two senders with the capacity
+    ///   timeout disabled, and open the connection window by ten bytes, which wakes the first
+    ///   sender with a claim on all of it.
+    /// - Close the first sender's send side without polling it again; its receive side stays
+    ///   open, so the stream is not dropped.
+    /// - Verify the second sender is woken and gets the ten bytes.
+    #[ntex::test]
+    async fn test_send_close_passes_claim() {
+        for trailers in [true, false] {
+            let s = BlockedSenders::new(2, 10, Seconds::ZERO).await;
+            s.connection_update(10);
+            assert_eq!(s.wakes(), [1, 0]);
+
+            if trailers {
+                s.streams[0].send_trailers(HeaderMap::default()).unwrap();
+            } else {
+                s.streams[0].send_payload(Bytes::new(), true).await.unwrap();
+            }
+            assert_eq!(s.wakes()[1], 1, "trailers: {trailers}");
+            assert!(
+                matches!(s.poll(1), std::task::Poll::Ready(Ok(10))),
+                "trailers: {trailers}"
+            );
+        }
+    }
+
+    /// STATEMENT: A queued sender that closes its send side is not given connection capacity.
+    ///
+    /// HOW:
+    /// - Block two senders with the capacity timeout disabled, and send trailers on the first
+    ///   one without polling it again, which leaves it in the blocked queue.
+    /// - Open the connection window by ten bytes.
+    /// - Verify the second sender is woken and gets all ten bytes.
+    #[ntex::test]
+    async fn test_send_close_leaves_blocked_queue() {
+        let s = BlockedSenders::new(2, 10, Seconds::ZERO).await;
+        s.streams[0].send_trailers(HeaderMap::default()).unwrap();
+        s.connection_update(10);
+        assert_eq!(s.wakes()[1], 1);
+        assert!(matches!(s.poll(1), std::task::Poll::Ready(Ok(10))));
+    }
+
     /// STATEMENT: A sender that closes its stream with the final data frame passes on only
     /// the connection capacity left after that frame.
     ///
