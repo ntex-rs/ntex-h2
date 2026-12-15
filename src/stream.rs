@@ -667,22 +667,13 @@ impl StreamRef {
     }
 
     pub(crate) fn recv_data(&self, data: Data) -> Result<Option<Message>, Error<StreamError>> {
+        let size = data.flow_controlled_len();
+
         // the window can be negative after a SETTINGS change, the peer must
         // not send data until it is positive again, but it may end the stream
         // with an empty frame (RFC 9113 §6.9.1)
-        if data.flow_controlled_len() > self.0.recv_window.get().window_size() {
-            // the stream is reset, only the connection level window is released
-            self.0.con.data_received(data.flow_controlled_len());
-            self.0.con.data_consumed(data.flow_controlled_len());
-            return Err(Error::new(StreamError::RecvWindowExceeded, self.service()));
-        }
-
-        // padding counts toward flow control, it is not delivered, so its
-        // capacity is released immediately
-        let len = data.payload().len() as u32;
-        let cap = Capacity::new(data.flow_controlled_len(), &self.0);
-        if data.flow_controlled_len() > len {
-            cap.consume(data.flow_controlled_len() - len);
+        if size > self.0.recv_window.get().window_size() {
+            return Err(self.reject_data(size, StreamError::RecvWindowExceeded));
         }
 
         #[cfg(feature = "trace")]
@@ -703,34 +694,54 @@ impl StreamRef {
                         Some(val) => {
                             self.0.content_length.set(ContentLength::Remaining(val));
                             if eof && val != 0 {
-                                return Err(Error::new(StreamError::WrongPayloadLength, self.service()));
+                                return Err(self.reject_data(size, StreamError::WrongPayloadLength));
                             }
                         }
                         None => {
-                            return Err(Error::new(StreamError::WrongPayloadLength, self.service()));
+                            return Err(self.reject_data(size, StreamError::WrongPayloadLength));
                         }
                     },
                     ContentLength::Head => {
                         if !data.payload().is_empty() {
-                            return Err(Error::new(StreamError::NonEmptyPayload, self.service()));
+                            return Err(self.reject_data(size, StreamError::NonEmptyPayload));
                         }
                     }
                     ContentLength::Omitted => (),
                 }
 
+                let cap = Capacity::new(size, &self.0);
                 if eof {
                     self.0.state_recv_close(None);
+                }
+
+                // padding counts toward flow control, it is not delivered, so its
+                // capacity is released immediately. it is released after the
+                // receive side is closed, a peer that ended the stream gets no
+                // stream `WINDOW_UPDATE`
+                let len = data.payload().len() as u32;
+                if size > len {
+                    cap.consume(size - len);
+                }
+
+                if eof {
                     Ok(Some(Message::eof_data(data.into_payload(), cap, self)))
                 } else {
                     Ok(Some(Message::data(data.into_payload(), cap, self)))
                 }
             }
-            HalfState::Idle => Err(Error::new(
-                StreamError::Idle("DATA framed received"),
-                self.service(),
-            )),
-            HalfState::Closed(_) => Err(Error::new(StreamError::Closed, self.service())),
+            HalfState::Idle => Err(self.reject_data(size, StreamError::Idle("DATA framed received"))),
+            HalfState::Closed(_) => Err(self.reject_data(size, StreamError::Closed)),
         }
+    }
+
+    /// Releases the connection window used by a rejected DATA frame.
+    ///
+    /// The stream is reset, so its window is not updated and the peer gets no
+    /// stream `WINDOW_UPDATE` for the frame.
+    fn reject_data(&self, size: u32, err: StreamError) -> Error<StreamError> {
+        self.0.con.data_received(size);
+        self.0.con.data_consumed(size);
+        Error::new(err, self.service())
     }
 
     pub(crate) fn recv_rst_stream(&self, frm: Reset) {

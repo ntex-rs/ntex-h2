@@ -69,14 +69,15 @@ impl RawServer {
 }
 
 async fn client() -> (SimpleClient, RawServer) {
+    client_with_cfg(SharedCfg::new("CLI").build()).await
+}
+
+/// Starts a client with `cfg` and a peer that has acknowledged its settings.
+async fn client_with_cfg(cfg: SharedCfg) -> (SimpleClient, RawServer) {
     let (cli, srv) = IoTest::create();
     cli.remote_buffer_cap(1024 * 1024);
     srv.remote_buffer_cap(1024 * 1024);
-    let client = SimpleClient::new(
-        Io::new(cli, SharedCfg::new("CLI").build()),
-        false,
-        "localhost".into(),
-    );
+    let client = SimpleClient::new(Io::new(cli, cfg), false, "localhost".into());
     let srv = RawServer {
         io: srv,
         codec: Codec::default(),
@@ -1083,4 +1084,95 @@ async fn negative_window_accepts_empty_end_of_stream() {
         }
         assert!(!client.is_closed());
     }
+}
+
+/// STATEMENT: The padding of a `Data` frame with END_STREAM is released without a stream
+/// `WindowUpdate`, since the peer has ended the stream.
+///
+/// HOW:
+/// - Configure a 30-byte stream window, whose update threshold is 10 bytes, and send a request
+///   without a body.
+/// - Send a response and a `Data` frame with END_STREAM carrying 1 byte and 20 bytes of
+///   padding, 22 flow-controlled bytes.
+/// - Assert the byte arrives as the end of the payload and stream 1 is sent no `WindowUpdate`;
+///   the client stays open.
+#[ntex::test]
+async fn padded_end_of_stream_skips_stream_window_update() {
+    let cfg = SharedCfg::new("CLI")
+        .add(ntex_h2::ServiceConfig::new().set_initial_window_size(30))
+        .build();
+    let (client, srv) = client_with_cfg(cfg).await;
+    let (_snd, rcv) = request(&client, Method::GET, true).await;
+    srv.response(1, HeaderMap::new(), false);
+
+    // DATA with END_STREAM and PADDED, pad length 20, data "x"
+    let mut frm = vec![0, 0, 22, 0, 0x9, 0, 0, 0, 1, 20, b'x'];
+    frm.resize(9 + 22, 0);
+    srv.io.write(frm);
+
+    assert!(matches!(next(&rcv).await, MessageKind::Headers { .. }));
+    match next(&rcv).await {
+        MessageKind::Eof(StreamEof::Data(data, _)) => assert_eq!(&data[..], b"x"),
+        kind => panic!("unexpected message: {kind:?}"),
+    }
+    let frames = srv.frames().await;
+    assert!(
+        !frames
+            .iter()
+            .any(|frm| matches!(frm, Frame::WindowUpdate(upd) if upd.stream_id() == 1)),
+        "{frames:?}"
+    );
+    assert!(!client.is_closed());
+}
+
+/// STATEMENT: A `Data` frame rejected for the stream's `content-length` releases connection
+/// capacity, and the reset stream is sent no `WindowUpdate`.
+///
+/// HOW:
+/// - Configure a 65,535-byte connection window, whose update threshold is 16,383 bytes, and
+///   send a request without a body.
+/// - Send a response with `content-length: 16385` and a 16,384-byte `Data` frame, consume it,
+///   and drain the client's frames.
+/// - Send another 16,384-byte `Data` frame and assert `StreamError::WrongPayloadLength`.
+/// - Assert the only `WindowUpdate` is a connection update of 16,384 bytes and stream 1 is
+///   reset with `Reason::PROTOCOL_ERROR`; the client stays open.
+#[ntex::test]
+async fn rejected_data_skips_stream_window_update() {
+    const SIZE: usize = 16_384;
+
+    let cfg = SharedCfg::new("CLI")
+        .add(ntex_h2::ServiceConfig::new().set_initial_connection_window_size(65_535))
+        .build();
+    let (client, srv) = client_with_cfg(cfg).await;
+    let (_snd, rcv) = request(&client, Method::GET, true).await;
+    srv.response(1, content_length("16385"), false);
+    srv.send(frame::Data::new(1.into(), Bytes::from(vec![0u8; SIZE])));
+    assert!(matches!(next(&rcv).await, MessageKind::Headers { .. }));
+    let MessageKind::Data(data, cap) = next(&rcv).await else {
+        panic!("expected data")
+    };
+    cap.consume(data.len() as u32);
+    let _ = srv.frames().await;
+
+    // the stream window has 32,768 bytes to reclaim with this frame, above
+    // its update threshold
+    srv.send(frame::Data::new(1.into(), Bytes::from(vec![0u8; SIZE])));
+    assert_eq!(stream_error(&rcv).await, StreamError::WrongPayloadLength);
+    let frames = srv.frames().await;
+    let updates: Vec<_> = frames
+        .iter()
+        .filter_map(|frm| match frm {
+            Frame::WindowUpdate(upd) => Some((upd.stream_id(), upd.size_increment())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates, [(StreamId::CON, 16_384)], "{frames:?}");
+    assert!(
+        frames.iter().any(|frm| matches!(
+            frm,
+            Frame::Reset(rst) if rst.stream_id() == 1 && rst.reason() == Reason::PROTOCOL_ERROR
+        )),
+        "{frames:?}"
+    );
+    assert!(!client.is_closed());
 }
