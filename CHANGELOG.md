@@ -1,5 +1,11 @@
 # Changes
 
+## [4.7.3] - 2026-12-15
+
+* Drop a pending publish handler once the connection is closed, even if the
+  dispatcher has not failed the stream yet. Before, a close raced with the
+  dispatcher could keep the handler alive until the worker stopped
+
 ## [4.7.2] - 2026-12-07
 
 * Speed up HPACK encoding when a field such as `x-request-id` has many different
