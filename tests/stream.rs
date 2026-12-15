@@ -741,17 +741,97 @@ async fn settings_ack_updates_stream_windows() {
     }
 }
 
-/// STATEMENT: Applying acknowledged settings resets a stream whose previously increased window
-/// would overflow.
+/// STATEMENT: Consuming data before the settings acknowledgment refills a stream window only up
+/// to the default initial window, so the acknowledgment grants the configured increase once.
 ///
 /// HOW:
-/// - Configure an initial window of `i32::MAX`, open a stream before acknowledgment, and
-///   consume received data to trigger a stream `WindowUpdate`.
-/// - Acknowledge settings and assert a reset with `Reason::FLOW_CONTROL_ERROR` and
-///   `StreamError::WindowOverflowed`.
-/// - Assert the client connection stays open.
+/// - Configure an initial window of 1,000,000, open a stream before acknowledgment, and
+///   receive and consume 30,000 bytes.
+/// - Assert the only stream `WindowUpdate` is 30,000, which refills the default window.
+/// - Acknowledge settings, send 1,000,000 bytes, and receive them while holding their capacity
+///   unconsumed.
+/// - Send one more byte and assert stream 1 is reset with `Reason::FLOW_CONTROL_ERROR` and the
+///   client stays open.
 #[ntex::test]
-async fn settings_ack_overflows_stream_window() {
+async fn settings_ack_grants_stream_window_once() {
+    const WINDOW: i32 = 1_000_000;
+
+    let (cli, srv) = IoTest::create();
+    cli.remote_buffer_cap(1024 * 1024);
+    srv.remote_buffer_cap(1024 * 1024);
+    let cfg = SharedCfg::new("CLI")
+        .add(ntex_h2::ServiceConfig::new().set_initial_window_size(WINDOW))
+        .build();
+    let client = SimpleClient::new(Io::new(cli, cfg), false, "localhost".into());
+    let srv = RawServer {
+        io: srv,
+        codec: Codec::default(),
+        buf: RefCell::new(BytesMut::new()),
+    };
+    srv.send(frame::Settings::default());
+    sleep(Millis(20)).await;
+    let preface = srv.io.read_any();
+    srv.buf.borrow_mut().extend_from_slice(&preface[24..]);
+
+    let (_snd, rcv) = request(&client, Method::POST, false).await;
+    srv.response(1, HeaderMap::new(), false);
+    for chunk in vec![0u8; 30_000].chunks(16_000) {
+        srv.send(frame::Data::new(1.into(), Bytes::copy_from_slice(chunk)));
+    }
+    let mut received = 0;
+    while received < 30_000 {
+        match next(&rcv).await {
+            MessageKind::Data(data, cap) => {
+                received += data.len();
+                cap.consume(data.len() as u32);
+            }
+            MessageKind::Headers { .. } => {}
+            kind => panic!("unexpected message: {kind:?}"),
+        }
+    }
+    let updates: Vec<_> = srv
+        .frames()
+        .await
+        .into_iter()
+        .filter_map(|frm| match frm {
+            Frame::WindowUpdate(upd) if upd.stream_id() == 1 => Some(upd.size_increment()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates, [30_000]);
+
+    srv.send(frame::Settings::ack());
+    for chunk in vec![0u8; WINDOW as usize].chunks(16_000) {
+        srv.send(frame::Data::new(1.into(), Bytes::copy_from_slice(chunk)));
+    }
+    // dropping a capacity consumes it
+    let mut held = Vec::new();
+    let mut received = 0;
+    while received < WINDOW as usize {
+        match next(&rcv).await {
+            MessageKind::Data(data, cap) => {
+                received += data.len();
+                held.push(cap);
+            }
+            kind => panic!("unexpected message: {kind:?}"),
+        }
+    }
+
+    srv.data(1, "x", false);
+    assert_eq!(srv.reset(1).await, Reason::FLOW_CONTROL_ERROR);
+    assert!(!client.is_closed());
+}
+
+/// STATEMENT: A stream opened before the settings acknowledgment does not overflow when the
+/// acknowledgment applies a configured initial window of `i32::MAX`.
+///
+/// HOW:
+/// - Configure an initial window of `i32::MAX`, open a stream before acknowledgment, receive
+///   and consume 4 bytes, and assert no stream `WindowUpdate` is emitted.
+/// - Acknowledge settings and send more data; assert the stream receives it.
+/// - Assert stream 1 is neither reset nor sent a `WindowUpdate`, and the client stays open.
+#[ntex::test]
+async fn settings_ack_with_max_window_keeps_early_stream() {
     let (cli, srv) = IoTest::create();
     cli.remote_buffer_cap(1024 * 1024);
     srv.remote_buffer_cap(1024 * 1024);
@@ -777,15 +857,27 @@ async fn settings_ack_overflows_stream_window() {
         panic!("expected data")
     };
     cap.consume(data.len() as u32);
+    let frames = srv.frames().await;
     assert!(
-        srv.frames()
-            .await
+        !frames
             .iter()
-            .any(|frm| matches!(frm, Frame::WindowUpdate(upd) if upd.stream_id() == 1))
+            .any(|frm| matches!(frm, Frame::WindowUpdate(upd) if upd.stream_id() == 1)),
+        "{frames:?}"
     );
 
     srv.send(frame::Settings::ack());
-    assert_eq!(srv.reset(1).await, Reason::FLOW_CONTROL_ERROR);
-    assert!(matches!(stream_error(&rcv).await, StreamError::WindowOverflowed));
+    srv.data(1, "more", false);
+    let MessageKind::Data(data, _) = next(&rcv).await else {
+        panic!("expected data")
+    };
+    assert_eq!(&data[..], b"more");
+    let frames = srv.frames().await;
+    assert!(
+        !frames.iter().any(|frm| matches!(
+            frm,
+            Frame::WindowUpdate(upd) if upd.stream_id() == 1
+        ) || matches!(frm, Frame::Reset(rst) if rst.stream_id() == 1)),
+        "{frames:?}"
+    );
     assert!(!client.is_closed());
 }

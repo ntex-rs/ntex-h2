@@ -41,6 +41,13 @@
   count off, so a peer could send empty CONTINUATION frames without end,
   because they do not grow the header block
 
+* Refill a stream receive window only up to the default 65,535 bytes until the
+  peer acknowledges the local settings, since the acknowledgment grants the
+  configured increase. Before, consuming data on such a stream refilled its
+  window to the configured size, so with `set_initial_window_size()` above
+  65,535 the peer could send almost twice the configured window, and a window
+  above 1,073,774,591 overflowed and reset the stream
+
 ## [4.7.2] - 2026-12-07
 
 * Speed up HPACK encoding when a field such as `x-request-id` has many different
