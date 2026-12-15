@@ -668,8 +668,9 @@ impl StreamRef {
 
     pub(crate) fn recv_data(&self, data: Data) -> Result<Option<Message>, Error<StreamError>> {
         // the window can be negative after a SETTINGS change, the peer must
-        // not send data until it is positive again
-        if data.flow_controlled_len().cast_signed() > self.0.recv_window.get().window_size {
+        // not send data until it is positive again, but it may end the stream
+        // with an empty frame (RFC 9113 §6.9.1)
+        if data.flow_controlled_len() > self.0.recv_window.get().window_size() {
             // the stream is reset, only the connection level window is released
             self.0.con.data_received(data.flow_controlled_len());
             self.0.con.data_consumed(data.flow_controlled_len());

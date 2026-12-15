@@ -1011,3 +1011,76 @@ async fn small_connection_window_skips_zero_update() {
     assert_eq!(updates, [1]);
     assert!(!client.is_closed());
 }
+
+/// STATEMENT: While the settings acknowledgment leaves a stream receive window negative, an
+/// empty `Data` frame with END_STREAM ends the stream, and a frame with data is still rejected.
+///
+/// HOW:
+/// - Configure an initial window of 10,000, open a stream before acknowledgment, receive 20,000
+///   bytes, and hold their capacity unconsumed.
+/// - Acknowledge settings, which leaves the stream window at -10,000.
+/// - Send an empty `Data` frame with END_STREAM and assert it arrives as the empty end of the
+///   payload, without a stream reset.
+/// - On a new connection, send 1 byte instead and assert stream 1 is reset with
+///   `Reason::FLOW_CONTROL_ERROR`; the client stays open in both cases.
+#[ntex::test]
+async fn negative_window_accepts_empty_end_of_stream() {
+    const SENT: usize = 20_000;
+
+    for (payload, eos) in [("", true), ("x", false)] {
+        let (cli, srv) = IoTest::create();
+        cli.remote_buffer_cap(1024 * 1024);
+        srv.remote_buffer_cap(1024 * 1024);
+        let cfg = SharedCfg::new("CLI")
+            .add(ntex_h2::ServiceConfig::new().set_initial_window_size(10_000))
+            .build();
+        let client = SimpleClient::new(Io::new(cli, cfg), false, "localhost".into());
+        let srv = RawServer {
+            io: srv,
+            codec: Codec::default(),
+            buf: RefCell::new(BytesMut::new()),
+        };
+        srv.send(frame::Settings::default());
+        sleep(Millis(20)).await;
+        let preface = srv.io.read_any();
+        srv.buf.borrow_mut().extend_from_slice(&preface[24..]);
+
+        let (_snd, rcv) = request(&client, Method::POST, false).await;
+        srv.response(1, HeaderMap::new(), false);
+        for chunk in vec![0u8; SENT].chunks(16_000) {
+            srv.send(frame::Data::new(1.into(), Bytes::copy_from_slice(chunk)));
+        }
+        let mut held = Vec::new();
+        let mut received = 0;
+        while received < SENT {
+            match next(&rcv).await {
+                MessageKind::Data(data, cap) => {
+                    received += data.len();
+                    held.push(cap);
+                }
+                MessageKind::Headers { .. } => {}
+                kind => panic!("unexpected message: {kind:?}"),
+            }
+        }
+        srv.send(frame::Settings::ack());
+        let _ = srv.frames().await;
+
+        srv.data(1, payload, eos);
+        if eos {
+            match next(&rcv).await {
+                MessageKind::Eof(StreamEof::Data(data, _)) => assert!(data.is_empty()),
+                kind => panic!("unexpected message: {kind:?}"),
+            }
+            let frames = srv.frames().await;
+            assert!(
+                !frames
+                    .iter()
+                    .any(|frm| matches!(frm, Frame::Reset(rst) if rst.stream_id() == 1)),
+                "{frames:?}"
+            );
+        } else {
+            assert_eq!(srv.reset(1).await, Reason::FLOW_CONTROL_ERROR);
+        }
+        assert!(!client.is_closed());
+    }
+}
