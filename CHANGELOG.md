@@ -105,6 +105,12 @@
   waited until their capacity timeout, or indefinitely without one. A stream
   that closed its send side while queued could still be given capacity
 
+* Send the initial connection `WINDOW_UPDATE` for any
+  `set_initial_connection_window_size()` above 65,535. Before, an increase
+  below the update threshold, a quarter of the window, was not sent, so with a
+  window of up to 87,378 bytes the peer could send only 65,535 bytes until up
+  to 16 KiB of received data was consumed
+
 ## [4.7.2] - 2026-12-07
 
 * Speed up HPACK encoding when a field such as `x-request-id` has many different
