@@ -112,8 +112,12 @@ impl InnerMut {
 }
 
 pub(crate) fn unregister(io: &StreamRef) {
-    TIMER.with(|timer| {
-        timer.storage.borrow_mut().unregister(io);
+    // streams are unregistered on drop, thread local storage can be destroyed
+    // already on thread shutdown, a stale entry of a busy storage only expires
+    let _ = TIMER.try_with(|timer| {
+        if let Ok(mut inner) = timer.storage.try_borrow_mut() {
+            inner.unregister(io);
+        }
     });
 }
 
@@ -520,5 +524,75 @@ mod tests {
         let cache = cached();
         assert_eq!(cache.len(), 1);
         assert!(cache[0] <= MAX_CACHED_CAPACITY);
+    }
+
+    /// STATEMENT: Unregistering a stream during thread-local destruction, after the timer
+    /// storage is destroyed, does not panic.
+    ///
+    /// HOW:
+    /// - On a new thread, initialize a thread-local stream holder before the timer storage, so
+    ///   the timer storage is destroyed first on thread exit.
+    /// - Run a runtime that registers a stream capacity timer and moves the stream into the
+    ///   holder.
+    /// - The holder's destructor unregisters the stream; verify it runs after the timer storage
+    ///   is destroyed and does not panic.
+    #[test]
+    fn unregister_during_thread_local_destruction() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        const DONE: u8 = 1;
+        const PANICKED: u8 = 2;
+        const TIMER_ALIVE: u8 = 3;
+        static RESULT: AtomicU8 = AtomicU8::new(0);
+
+        struct Holder(RefCell<Option<StreamRef>>);
+
+        impl Drop for Holder {
+            fn drop(&mut self) {
+                if let Some(io) = self.0.take() {
+                    let res = if TIMER.try_with(|_| ()).is_ok() {
+                        TIMER_ALIVE
+                    } else if catch_unwind(AssertUnwindSafe(|| unregister(&io))).is_err() {
+                        PANICKED
+                    } else {
+                        DONE
+                    };
+                    RESULT.store(res, Ordering::SeqCst);
+                }
+            }
+        }
+
+        thread_local! {
+            static HOLDER: Holder = const { Holder(RefCell::new(None)) };
+        }
+
+        std::thread::spawn(|| {
+            HOLDER.with(|_| ());
+            ntex::rt::System::build()
+                .name("tls")
+                .testing()
+                .build(ntex::rt::DefaultRuntime)
+                .block_on(async {
+                    let cfg = SharedCfg::new("SRV").add(ServiceConfig::new()).build();
+                    let (wire, _peer) = IoTest::create();
+                    let io = Io::new(wire, cfg.clone());
+                    let con = Connection::new(
+                        true,
+                        io.get_ref(),
+                        Codec::default(),
+                        cfg.get(),
+                        false,
+                        false,
+                        pool::new(),
+                    );
+                    let stream = StreamRef::new(StreamId::from(1), true, con);
+                    register(Seconds(5), &stream);
+                    HOLDER.with(|holder| *holder.0.borrow_mut() = Some(stream));
+                });
+        })
+        .join()
+        .unwrap();
+        assert_eq!(RESULT.load(Ordering::SeqCst), DONE);
     }
 }

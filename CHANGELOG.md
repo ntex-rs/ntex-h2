@@ -117,6 +117,17 @@
   and with 0 the connection could receive no more data. Document that
   `set_initial_window_size(0)` stops the peer from sending body data
 
+* Do not panic when a stream waiting for send capacity is dropped during
+  thread-local destruction, as when a runtime kept in a thread local is
+  dropped on thread exit. Before, unregistering its capacity timeout accessed
+  the already destroyed timer storage, and the panic aborted the process
+
+* `SimpleClient::is_ready()` returns `false` for a failed or disconnecting
+  connection, like `reserve()` and `ready()`. Before, it checked only the
+  active stream count and reported a closed connection as ready. Document that
+  `disconnect_on_drop()` applies to both halves of a stream and disconnects
+  only if a half is dropped unfinished
+
 ## [4.7.2] - 2026-12-07
 
 * Speed up HPACK encoding when a field such as `x-request-id` has many different

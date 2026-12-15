@@ -163,9 +163,10 @@ impl SimpleClient {
     /// Returns whether the connection can open another stream.
     ///
     /// Readiness depends on the active stream count and the peer's concurrency
-    /// setting.
+    /// setting. A failed or disconnecting connection is not ready, like for
+    /// [`reserve`](Self::reserve) and [`ready`](Self::ready).
     pub fn is_ready(&self) -> bool {
-        self.0.con.can_create_new_stream()
+        self.0.con.is_ready()
     }
 
     #[inline]

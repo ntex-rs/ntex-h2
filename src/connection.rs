@@ -520,16 +520,37 @@ impl Connection {
         }
     }
 
+    /// Returns whether a local stream can be opened without waiting, the
+    /// connection is not failed or disconnecting and the stream limit is not
+    /// reached.
+    ///
+    /// Checks the same state as `check_error_with_disconnect()` without
+    /// creating an error.
+    pub(crate) fn is_ready(&self) -> bool {
+        let err = self.0.error.take();
+        let failed = err.is_some();
+        self.0.error.set(err);
+
+        !failed
+            && self.0.go_away.get().is_none()
+            && !self
+                .0
+                .flags
+                .get()
+                .contains(ConnectionFlags::DISCONNECT_WHEN_READY)
+            && self.can_create_new_stream()
+    }
+
     /// Reserves a local stream, the stream is counted as active.
     pub(crate) fn reserve_stream(&self) -> bool {
-        if self.check_error_with_disconnect().is_err() || !self.can_create_new_stream() {
-            false
-        } else {
+        if self.is_ready() {
             self.0
                 .active_local_streams
                 .set(self.0.active_local_streams.get() + 1);
             self.0.reserved_streams.set(self.0.reserved_streams.get() + 1);
             true
+        } else {
+            false
         }
     }
 
@@ -2487,6 +2508,37 @@ mod tests {
 
         assert_eq!(client.max_streams(), None);
         assert!(client.is_ready());
+    }
+
+    /// STATEMENT: A client connection that cannot open streams is not ready, even below the
+    /// peer's concurrency limit.
+    ///
+    /// HOW:
+    /// - Open a stream, then start a graceful disconnect with `close()` while the stream is
+    ///   open, and verify the disconnecting client is not ready and cannot reserve a stream.
+    /// - Close the peer side of a second client connection, and verify the failed client is not
+    ///   ready and cannot reserve a stream.
+    #[ntex::test]
+    async fn test_is_ready_follows_connection_state() {
+        let (client, _srv) = window_client_with(65_535, Seconds::ZERO).await;
+        let (_stream, _recv) = client
+            .send(Method::POST, "/".into(), HeaderMap::default(), false)
+            .await
+            .unwrap();
+        assert!(client.is_ready());
+        client.close();
+        assert!(client.is_disconnecting());
+        assert!(!client.is_ready());
+        assert!(client.reserve().is_none());
+
+        let (client, srv) = window_client_with(65_535, Seconds::ZERO).await;
+        assert!(client.is_ready());
+        srv.close().await;
+        sleep(Millis(50)).await;
+        assert!(client.is_closed());
+        assert!(!client.is_disconnecting());
+        assert!(!client.is_ready());
+        assert!(client.reserve().is_none());
     }
 
     /// STATEMENT: A client treats `SETTINGS_ENABLE_PUSH=1` from the server as a connection

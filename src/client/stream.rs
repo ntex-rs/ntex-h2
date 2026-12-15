@@ -192,7 +192,13 @@ impl SendStream {
     }
 
     #[inline]
-    /// Configures the connection to disconnect after this stream is dropped.
+    /// Configures the connection to disconnect if the stream is dropped unfinished.
+    ///
+    /// Applies to both halves of the stream: dropping the [`SendStream`] before
+    /// its send side is closed, or the [`RecvStream`] before the response is
+    /// fully received, resets the stream and starts a graceful disconnect. The
+    /// connection refuses new streams and closes after its other streams
+    /// finish. Halves dropped after they finish do not disconnect it.
     pub fn disconnect_on_drop(&self) {
         self.0.disconnect_on_drop();
     }
@@ -247,7 +253,13 @@ impl RecvStream {
     }
 
     #[inline]
-    /// Configures the connection to disconnect after this stream is dropped.
+    /// Configures the connection to disconnect if the stream is dropped unfinished.
+    ///
+    /// Applies to both halves of the stream: dropping the [`SendStream`] before
+    /// its send side is closed, or the [`RecvStream`] before the response is
+    /// fully received, resets the stream and starts a graceful disconnect. The
+    /// connection refuses new streams and closes after its other streams
+    /// finish. Halves dropped after they finish do not disconnect it.
     pub fn disconnect_on_drop(&self) {
         self.0.disconnect_on_drop();
     }
