@@ -424,6 +424,62 @@ async fn ready_waiter_passes_notification_on_completion() {
     assert_eq!(selected.id(), client.id());
 }
 
+/// STATEMENT: A full connection that starts disconnecting no longer counts toward the
+/// connection limit, so a readiness waiter completes and wakes the acquisition waiter queued
+/// behind it, which opens a replacement connection.
+///
+/// HOW:
+/// - Reserve the only stream of a single-connection pool and assert the pool is not ready.
+/// - Poll `ready` and `client` waiters to pending, then let the peer send `GoAway` and wait
+///   until the connection is disconnecting while the reservation keeps it open.
+/// - Assert the pool is ready, the readiness waiter completes and the acquisition waiter is
+///   woken and receives a second connection.
+#[ntex::test]
+async fn disconnecting_connection_wakes_waiters() {
+    let peers = Peers::default();
+    let (p, s) = (peers.clone(), settings(Some(1)));
+    let pool = Client::builder("localhost")
+        .connection_limit(1)
+        .connector(async move |_| connect(&p, &s))
+        .build(SharedCfg::default());
+    let client = pool.client().await.unwrap();
+    wait_for_stream_limit(&client, 1).await;
+    let _reservation = client.reserve().unwrap();
+    assert!(!pool.is_ready());
+
+    let mut ready = Box::pin(pool.ready());
+    let mut waiting = Box::pin(pool.client());
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(wakes.clone());
+    assert!(
+        ready
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert!(
+        waiting
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    peers.borrow()[0].write(encode(frame::GoAway::new(Reason::NO_ERROR)));
+    timeout(Millis(1_000), async {
+        while !client.is_disconnecting() {
+            sleep(Millis(1)).await;
+        }
+    })
+    .await
+    .expect("connection is not disconnecting");
+    assert!(pool.is_ready());
+    timeout(Millis(1_000), ready).await.unwrap();
+    assert!(wakes.0.load(Ordering::Relaxed) > 0);
+    let selected = timeout(Millis(1_000), waiting).await.unwrap().unwrap();
+    assert_ne!(selected.id(), client.id());
+    assert_eq!(pool.stat_total_connections(), 2);
+}
+
 /// STATEMENT: Without a peer stream limit, the configured pool stream limit determines
 /// connection selection.
 ///

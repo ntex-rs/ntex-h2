@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::task::{Context, Poll, Waker};
-use std::{cell::Cell, cell::RefCell, fmt, marker::PhantomData, rc::Rc, time::Duration};
+use std::time::{Duration, SystemTime};
+use std::{cell::Cell, cell::RefCell, fmt, marker::PhantomData, rc::Rc};
 
 use ntex_bytes::ByteString;
 use ntex_error::Error;
@@ -120,7 +121,7 @@ impl Client {
         let cfg = &self.inner.config;
 
         // can create new connection
-        if !cfg.connecting.get() && (num < cfg.maxconn || (cfg.minconn > 0 && num < cfg.minconn)) {
+        if cfg.can_connect(num) {
             // create new connection
             cfg.connecting.set(true);
 
@@ -153,7 +154,6 @@ impl Client {
     fn get_client(&self) -> (Option<SimpleClient>, usize) {
         let cfg = &self.inner.config;
         let now = system_time();
-        let lifetime = cfg.conn_lifetime.non_zero();
         let mut connections = cfg.connections.borrow_mut();
 
         // cleanup connections
@@ -167,10 +167,7 @@ impl Client {
                 ntex_util::spawn(async move {
                     let _ = con.disconnect().disconnect_timeout(timeout).await;
                 });
-            } else if lifetime
-                && now.duration_since(connections[idx].created()).unwrap_or_default()
-                    > cfg.conn_lifetime_dur
-            {
+            } else if cfg.is_expired(&connections[idx], now) {
                 let con = connections.remove(idx);
                 con.close();
             } else {
@@ -265,15 +262,24 @@ impl Client {
     /// Returns whether a request can be started without waiting.
     ///
     /// Readiness depends on connection limits and available stream capacity.
+    /// Closed, disconnecting and expired connections do not count toward the
+    /// limit, [`client`](Self::client) replaces them.
     pub fn is_ready(&self) -> bool {
-        let connections = self.inner.config.connections.borrow();
-        for client in &*connections {
+        let cfg = &self.inner.config;
+        let now = system_time();
+        let connections = cfg.connections.borrow();
+        let mut num = 0;
+        for client in connections
+            .iter()
+            .filter(|c| !c.is_closed() && !c.is_disconnecting() && !cfg.is_expired(c, now))
+        {
             if client.is_ready() {
                 return true;
             }
+            num += 1;
         }
 
-        !self.inner.config.connecting.get() && connections.len() < self.inner.config.maxconn
+        cfg.can_connect(num)
     }
 
     #[inline]
@@ -283,12 +289,16 @@ impl Client {
     /// Dropping this future removes its queued waiter and passes any unused
     /// capacity notification to another waiter.
     pub async fn ready(&self) {
-        loop {
+        while !self.is_ready() {
+            let _ = self.wait_for_capacity().await;
+            // the pool may still be unready if another request took the capacity,
+            // keep waiting without waking the next waiter, so that unready
+            // waiters do not wake each other in a loop
             if self.is_ready() {
+                // waiting for readiness does not take the capacity, pass it on
+                notify(&mut self.waiters.borrow_mut());
                 break;
             }
-            let _ = self.wait_for_capacity().await;
-            notify(&mut self.waiters.borrow_mut());
         }
     }
 }
@@ -342,6 +352,19 @@ struct InnerConfig {
     total_connections: Cell<usize>,
     connect_errors: Cell<usize>,
     pool: pool::Pool<()>,
+}
+
+impl InnerConfig {
+    /// Returns whether a new connection can be opened while `num` connections are in use.
+    fn can_connect(&self, num: usize) -> bool {
+        !self.connecting.get() && (num < self.maxconn || (self.minconn > 0 && num < self.minconn))
+    }
+
+    /// Returns whether the connection is older than the configured lifetime.
+    fn is_expired(&self, client: &SimpleClient, now: SystemTime) -> bool {
+        self.conn_lifetime.non_zero()
+            && now.duration_since(client.created()).unwrap_or_default() > self.conn_lifetime_dur
+    }
 }
 
 impl<A> ClientBuilder<A, DefaultConnector<A>>
@@ -554,9 +577,51 @@ impl<A, S> fmt::Debug for ClientBuilder<A, S> {
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
+    use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
+    use std::{future::Future, task::Wake};
 
     use super::*;
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// STATEMENT: A readiness waiter woken while the pool is still unready waits again without
+    /// waking the next waiter, so two such waiters do not wake each other in a loop.
+    ///
+    /// HOW:
+    /// - Disable connections and poll two `ready` waiters with counting wakers to pending.
+    /// - Send one capacity notification and poll both waiters several times.
+    /// - Assert only the notified waiter was woken, once, and both remain pending and queued.
+    #[test]
+    fn unready_waiters_do_not_wake_each_other() {
+        let pool = Client::builder("localhost")
+            .minconn(0)
+            .connection_limit(0)
+            .build(SharedCfg::default());
+        let counts = [Arc::new(WakeCount::default()), Arc::new(WakeCount::default())];
+        let wakers = counts.each_ref().map(|w| Waker::from(w.clone()));
+        let mut waiters = [Box::pin(pool.ready()), Box::pin(pool.ready())];
+        let mut poll_all = || {
+            for (waiter, waker) in waiters.iter_mut().zip(&wakers) {
+                assert!(waiter.as_mut().poll(&mut Context::from_waker(waker)).is_pending());
+            }
+        };
+
+        poll_all();
+        notify(&mut pool.waiters.borrow_mut());
+        for _ in 0..4 {
+            poll_all();
+        }
+        assert_eq!(counts[0].0.load(Ordering::Relaxed), 1);
+        assert_eq!(counts[1].0.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.waiters.borrow().len(), 2);
+    }
 
     /// STATEMENT: Canceled readiness and acquisition waiters are removed from the pool queue
     /// without accumulating.
