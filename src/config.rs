@@ -106,6 +106,10 @@ impl ServiceConfig {
     /// The initial window of a stream is used as part of flow control. For more
     /// details, see [flow control](https://www.rfc-editor.org/rfc/rfc9113#section-5.2).
     ///
+    /// A stream window is replenished only as received data is consumed, so it bounds
+    /// the amount of unconsumed data buffered for each stream. With 0, the peer cannot
+    /// send body data once it acknowledges the settings, and streams with a body stall.
+    ///
     /// The default value is 65,535.
     ///
     /// # Panics
@@ -132,8 +136,8 @@ impl ServiceConfig {
     /// unconsumed data buffered for all streams of the connection.
     ///
     /// The connection window starts at 65,535 and can only be increased with
-    /// `WINDOW_UPDATE` frames, smaller values do not shrink it. A larger value is
-    /// announced with a `WINDOW_UPDATE` frame when the connection starts.
+    /// `WINDOW_UPDATE` frames, so values below 65,535 are raised to 65,535. A larger
+    /// value is announced with a `WINDOW_UPDATE` frame when the connection starts.
     ///
     /// The default value is 4 MiB.
     ///
@@ -142,6 +146,9 @@ impl ServiceConfig {
     /// Panics if `size` is negative.
     pub fn set_initial_connection_window_size(mut self, size: i32) -> Self {
         assert!((0..=consts::MAX_WINDOW_SIZE).contains(&size));
+        // a smaller limit cannot shrink the initial window, it would only stop
+        // replenishing it, with 0 for good
+        let size = size.max(frame::DEFAULT_INITIAL_WINDOW_SIZE);
         self.connection_window_sz = size;
         self.connection_window_sz_threshold = ((size as f32) / 4.0) as u32;
         self

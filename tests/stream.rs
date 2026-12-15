@@ -946,71 +946,57 @@ async fn settings_ack_with_tiny_window_skips_zero_update() {
     }
 }
 
-/// STATEMENT: A connection window below 4 bytes does not produce a connection `WindowUpdate`
-/// with a zero increment when consumed data leaves nothing to reclaim.
+/// STATEMENT: A connection window configured below 65,535 is raised to 65,535, so consumed data
+/// keeps replenishing the connection window instead of stalling the connection.
 ///
 /// HOW:
-/// - Configure a connection window of 3 and receive 65,532 bytes and then 1 byte on stream 1,
-///   holding every capacity until all data is received.
-/// - Consume the 65,532 bytes, which leaves the window 1 byte below its limit with that byte
-///   still unconsumed, then consume the last byte.
-/// - Assert the only connection `WindowUpdate` has an increment of 1 and the client stays open.
+/// - Configure connection windows of 0, 3 and 1,000, then receive and consume 32,000 bytes on
+///   stream 1.
+/// - Assert a connection `WindowUpdate` of 32,000 restores the full 65,535-byte window.
+/// - Receive another 65,535 bytes, which the peer can send only with the full window, and
+///   assert they all arrive and the client stays open.
 #[ntex::test]
-async fn small_connection_window_skips_zero_update() {
-    const SENT: usize = 65_532;
-
-    let (cli, srv) = IoTest::create();
-    cli.remote_buffer_cap(1024 * 1024);
-    srv.remote_buffer_cap(1024 * 1024);
-    let cfg = SharedCfg::new("CLI")
-        .add(ntex_h2::ServiceConfig::new().set_initial_connection_window_size(3))
-        .build();
-    let client = SimpleClient::new(Io::new(cli, cfg), false, "localhost".into());
-    let srv = RawServer {
-        io: srv,
-        codec: Codec::default(),
-        buf: RefCell::new(BytesMut::new()),
-    };
-    srv.send(frame::Settings::default());
-    srv.send(frame::Settings::ack());
-    sleep(Millis(20)).await;
-    let preface = srv.io.read_any();
-    srv.buf.borrow_mut().extend_from_slice(&preface[24..]);
-
-    let (_snd, rcv) = request(&client, Method::POST, false).await;
-    srv.response(1, HeaderMap::new(), false);
-    for chunk in vec![0u8; SENT].chunks(16_000) {
-        srv.send(frame::Data::new(1.into(), Bytes::copy_from_slice(chunk)));
-    }
-    srv.data(1, "x", false);
-    let mut held = Vec::new();
-    let mut received = 0;
-    while received < SENT + 1 {
-        match next(&rcv).await {
-            MessageKind::Data(data, cap) => {
-                received += data.len();
-                held.push((data.len() as u32, cap));
+async fn small_connection_window_is_raised_to_default() {
+    async fn receive(srv: &RawServer, rcv: &RecvStream, size: usize) {
+        for chunk in vec![0u8; size].chunks(16_000) {
+            srv.send(frame::Data::new(1.into(), Bytes::copy_from_slice(chunk)));
+        }
+        let mut received = 0;
+        while received < size {
+            match next(rcv).await {
+                // dropping the capacity consumes the data
+                MessageKind::Data(data, _cap) => received += data.len(),
+                kind => panic!("unexpected message: {kind:?}"),
             }
-            MessageKind::Headers { .. } => {}
-            kind => panic!("unexpected message: {kind:?}"),
         }
     }
-    let _ = srv.frames().await;
 
-    for (size, cap) in held {
-        cap.consume(size);
+    for window in [0, 3, 1_000] {
+        let cfg = SharedCfg::new("CLI")
+            .add(ntex_h2::ServiceConfig::new().set_initial_connection_window_size(window))
+            .build();
+        let (client, srv) = client_with_cfg(cfg).await;
+        let (_snd, rcv) = request(&client, Method::GET, true).await;
+        srv.response(1, HeaderMap::new(), false);
+        assert!(matches!(next(&rcv).await, MessageKind::Headers { .. }));
+        let _ = srv.frames().await;
+
+        receive(&srv, &rcv, 32_000).await;
+        let updates: Vec<_> = srv
+            .frames()
+            .await
+            .into_iter()
+            .filter_map(|frm| match frm {
+                Frame::WindowUpdate(upd) if upd.stream_id().is_zero() => Some(upd.size_increment()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(updates, [32_000], "window: {window}");
+
+        receive(&srv, &rcv, 65_535).await;
+        let _ = srv.frames().await;
+        assert!(!client.is_closed(), "window: {window}");
     }
-    let updates: Vec<_> = srv
-        .frames()
-        .await
-        .into_iter()
-        .filter_map(|frm| match frm {
-            Frame::WindowUpdate(upd) if upd.stream_id().is_zero() => Some(upd.size_increment()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(updates, [1]);
-    assert!(!client.is_closed());
 }
 
 /// STATEMENT: While the settings acknowledgment leaves a stream receive window negative, an
