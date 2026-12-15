@@ -385,12 +385,10 @@ where
     F: Future<Output = Result<(), PErr>>,
 {
     let result = if watch_reset {
-        // a reset wakes all publish calls of the stream
-        let io = inner.connection.io();
+        // a reset or a closed connection wakes all publish calls of the stream
         let waiter = stream.on_reset();
         let mut pinned = std::pin::pin!(call);
         let mut first = true;
-        let mut watch = true;
         let result = future::poll_fn(|cx| {
             if first {
                 first = false;
@@ -398,27 +396,24 @@ where
                     return Poll::Ready(Some(result));
                 }
 
-                let closed = waiter.poll_ready(cx).is_ready();
                 // A reset or I/O close during the first poll predates registration.
-                return if stream.has_error() {
+                let _ = waiter.poll_ready(cx);
+                return if stream.is_reset() {
                     Poll::Ready(None)
                 } else {
-                    if closed {
-                        cx.waker().wake_by_ref();
-                    }
                     Poll::Pending
                 };
             }
 
-            // the stream is reset during the call, the request body
-            // can outlive the response
-            while watch && waiter.poll_ready(cx).is_ready() {
-                if stream.has_error() {
+            // the stream is reset or the connection is closed during the call,
+            // the request body can outlive the response. A closed io keeps the
+            // waiter ready without registering, the dispatcher fails the stream
+            // later and wakes nothing.
+            while waiter.poll_ready(cx).is_ready() {
+                if stream.is_reset() {
                     log::trace!("{}: Stream is closed {:?}", stream.tag(), stream.id());
                     return Poll::Ready(None);
                 }
-                // a closed io keeps the waiter ready
-                watch = !io.is_closed();
             }
             pinned.as_mut().poll(cx).map(Some)
         })
@@ -789,14 +784,12 @@ mod tests {
         assert_eq!(dropped.get(), 1);
     }
 
-    /// STATEMENT: Closing I/O during the first handler poll does not lose the wake
-    /// needed to observe a subsequent connection failure.
+    /// STATEMENT: Closing I/O during the first handler poll cancels the pending call
+    /// even though the stream is already removed from the connection and not failed.
     ///
     /// HOW:
     /// - Complete a response, report its transport as stopped, and leave the handler pending.
-    /// - Assert the first publication poll schedules another poll despite the stream
-    ///   already being removed from the connection.
-    /// - Fail the connection and verify publication completes and drops the handler.
+    /// - Poll publication once and assert it completes and drops the handler.
     #[ntex::test]
     async fn publish_io_closed_during_first_poll() {
         let dropped = Rc::new(Cell::new(0));
@@ -814,15 +807,42 @@ mod tests {
         transport.set(Some(ctx));
         inner.publish.ready().await.unwrap();
         let (stream, msg) = request(&inner, true);
+        let mut fut = std::pin::pin!(publish(msg, stream, &inner));
+
+        assert!(matches!(
+            fut.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(None))
+        ));
+        assert_eq!(dropped.get(), 1);
+    }
+
+    /// STATEMENT: Closing I/O after the first handler poll cancels the pending call
+    /// without waiting for the dispatcher to fail the stream, which wakes nothing.
+    ///
+    /// HOW:
+    /// - Leave the handler of an open request pending and poll publication once.
+    /// - Report the transport as stopped and assert the publish task is woken while
+    ///   the stream is not failed.
+    /// - Poll again and assert publication completes and drops the handler.
+    #[ntex::test]
+    async fn publish_io_closed_after_first_poll() {
+        let dropped = Rc::new(Cell::new(0));
+        let dropped2 = dropped.clone();
+        let (inner, _io, ctx) = setup(Pipeline::new((), async move |_: Message| {
+            let _guard = DropCount(dropped2.clone());
+            future::pending::<Result<(), ()>>().await
+        }));
+        inner.publish.ready().await.unwrap();
+        let (stream, msg) = request(&inner, false);
         let wakes = Arc::new(WakeCount::default());
         let waker = Waker::from(wakes.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut fut = std::pin::pin!(publish(msg, stream, &inner));
+        let mut fut = std::pin::pin!(publish(msg, stream.clone(), &inner));
 
         assert!(fut.as_mut().poll(&mut cx).is_pending());
+        ctx.stopped(None);
         assert!(wakes.0.load(Ordering::Relaxed) > 0);
-        assert_eq!(dropped.get(), 0);
-        assert_eq!(inner.connection.recv_half().disconnect(), HashMap::default());
+        assert!(!stream.has_error());
         assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(None))));
         assert_eq!(dropped.get(), 1);
     }
