@@ -201,12 +201,23 @@ impl SendStream {
     /// Polls for available send capacity.
     ///
     /// Starts the capacity timeout while capacity is unavailable, see
-    /// [`SendStream::send_capacity`].
+    /// [`SendStream::send_capacity`]. A caller that stops polling before the
+    /// poll returns `Ready` must call
+    /// [`cancel_send_capacity`](Self::cancel_send_capacity), see
+    /// [`StreamRef::poll_send_capacity`](crate::StreamRef::poll_send_capacity).
     pub fn poll_send_capacity(
         &self,
         cx: &Context<'_>,
     ) -> Poll<Result<WindowSize, Error<OperationError>>> {
         self.0.poll_send_capacity(cx)
+    }
+
+    #[inline]
+    /// Stops waiting for send capacity.
+    ///
+    /// See [`StreamRef::cancel_send_capacity`](crate::StreamRef::cancel_send_capacity).
+    pub fn cancel_send_capacity(&self) {
+        self.0.cancel_send_capacity();
     }
 }
 

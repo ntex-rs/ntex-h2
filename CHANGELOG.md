@@ -97,6 +97,14 @@
   services failed, the connection closed without `GOAWAY`, since the
   dispatcher's stop item waits for readiness and never reached the service
 
+* Pass on the connection send capacity reserved for a stream waiting in
+  `poll_send_capacity()` when its send side closes, and add
+  `cancel_send_capacity()` to `StreamRef` and `client::SendStream` for callers
+  that stop polling. Before, a stream woken for capacity kept the reservation
+  until it polled again, sent data or closed both sides, so other streams
+  waited until their capacity timeout, or indefinitely without one. A stream
+  that closed its send side while queued could still be given capacity
+
 ## [4.7.2] - 2026-12-07
 
 * Speed up HPACK encoding when a field such as `x-request-id` has many different
