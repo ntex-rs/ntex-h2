@@ -20,6 +20,14 @@
   `Client::is_ready()`, `client()` replaces them. Before, a busy connection
   that received `GOAWAY` kept `ready()` waiting until its streams finished
 
+* Reject a request whose `:authority`, `:scheme`, `:path` or `:protocol` value
+  has a control character, space or DEL as malformed, with a `PROTOCOL_ERROR`
+  reset of the stream (RFC 9113 §8.2.1, §8.3.1). This also applies to values
+  from the HPACK dynamic table. Before, any UTF-8 value was accepted, so CR or
+  LF could reach the request URI and authority. Values are checked once when
+  they are decoded, and visible ASCII values no longer need a separate UTF-8
+  check
+
 ## [4.7.2] - 2026-12-07
 
 * Speed up HPACK encoding when a field such as `x-request-id` has many different

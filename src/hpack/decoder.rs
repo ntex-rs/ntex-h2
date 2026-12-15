@@ -3,7 +3,7 @@ use std::{cmp, collections::VecDeque, ops::Range, str::Utf8Error};
 use ntex_bytes::{ByteString, Bytes, BytesMut};
 use ntex_http::{Method, StatusCode, compat, header};
 
-use super::{Header, huffman};
+use super::{Header, header::pseudo_value, huffman};
 
 /// Number of recently decoded `:path` values kept per connection.
 const PATH_CACHE_SLOTS: usize = 4;
@@ -19,6 +19,8 @@ pub struct Decoder {
     table: Table,
     buffer: BytesMut,
     paths: PathCache,
+    /// A decoded pseudo-header value has a control character, space or DEL
+    invalid_pseudo: bool,
 }
 
 /// Represents all errors that can be encountered while performing the decoding
@@ -167,6 +169,9 @@ struct Table {
     entries: VecDeque<Header>,
     size: usize,
     max_size: usize,
+    /// Entries with an invalid pseudo-header value, entries are checked on
+    /// use only while there are any
+    invalid: usize,
 }
 
 /// Recently decoded `:path` literals, keyed on their encoded octets.
@@ -219,6 +224,7 @@ impl Decoder {
             table: Table::new(size),
             buffer: BytesMut::with_capacity(4096),
             paths: PathCache::default(),
+            invalid_pseudo: false,
         }
     }
 
@@ -231,6 +237,17 @@ impl Decoder {
         self.table = Table::new(self.table.max_size);
         self.buffer = BytesMut::new();
         self.paths = PathCache::default();
+        self.invalid_pseudo = false;
+    }
+
+    /// Returns whether a `:authority`, `:scheme`, `:path` or `:protocol` value
+    /// decoded since the last call has a control character, space or DEL.
+    ///
+    /// A value is checked once, when it is read from a literal. Only valid
+    /// values are kept in the `:path` cache, and dynamic table entries are
+    /// checked on use only while the table holds an invalid one.
+    pub(crate) fn take_invalid_pseudo(&mut self) -> bool {
+        std::mem::take(&mut self.invalid_pseudo)
     }
 
     #[cfg(test)]
@@ -291,7 +308,7 @@ impl Decoder {
                     // tracing::trace!(rem = src.remaining(), kind = %"Indexed");
                     can_resize = false;
                     let index = decode_int(src, 7)?;
-                    self.table.visit(index, &mut f)?;
+                    self.table.visit(index, &mut self.invalid_pseudo, &mut f)?;
                     src.commit();
                 }
                 Representation::LiteralWithIndexing => {
@@ -299,8 +316,9 @@ impl Decoder {
                     can_resize = false;
                     let entry = self.decode_literal(src, true, true)?;
 
-                    // Insert the header into the table
-                    self.table.insert(entry.clone());
+                    // Insert the header into the table, its value can be
+                    // invalid only if the block has an invalid one
+                    self.table.insert(entry.clone(), self.invalid_pseudo);
                     src.commit();
 
                     f(entry);
@@ -373,7 +391,7 @@ impl Decoder {
             // Read the name as a literal
             let name = self.decode_string(buf)?;
             let value = self.decode_string(buf)?;
-            Header::new(&name, value)
+            Header::decode(&name, value, &mut self.invalid_pseudo)
         } else if cache && (table_idx == 4 || table_idx == 5) {
             // static `:path` name
             self.decode_path(buf)
@@ -382,7 +400,8 @@ impl Decoder {
             self.table.check_index(table_idx)?;
             let value = self.decode_string(buf)?;
 
-            self.table.get_with_value(table_idx, value)
+            self.table
+                .get_with_value(table_idx, value, &mut self.invalid_pseudo)
         }
     }
 
@@ -404,8 +423,13 @@ impl Decoder {
             return Ok(Header::Path(value));
         }
 
-        // Invalid values fail here and are never cached
-        let value = ByteString::try_from(self.string_value(buf, huff, range)?)?;
+        // Only valid values are cached, a hit is not checked again
+        let mut invalid = false;
+        let value = pseudo_value(self.string_value(buf, huff, range)?, &mut invalid)?;
+        if invalid {
+            self.invalid_pseudo = true;
+            return Ok(Header::Path(value));
+        }
         match lookup {
             PathLookup::Seen(idx) => self.paths.fill(idx, &value),
             PathLookup::Miss if cacheable => self.paths.admit(key, tag),
@@ -661,6 +685,7 @@ impl Table {
             entries: VecDeque::new(),
             size: 0,
             max_size,
+            invalid: 0,
         }
     }
 
@@ -668,7 +693,8 @@ impl Table {
         self.size
     }
 
-    /// Visits the entry at the given index.
+    /// Visits the entry at the given index, `invalid` is set if the entry has
+    /// an invalid pseudo-header value.
     ///
     /// The table is 1-indexed and constructed in such a way that the first
     /// entries belong to the static table, followed by entries in the dynamic
@@ -678,7 +704,12 @@ impl Table {
     ///
     /// [HPACK section 2.3.3]: https://www.rfc-editor.org/rfc/rfc7541#section-2.3.3
     #[inline]
-    fn visit(&self, index: usize, f: &mut impl FnMut(Header)) -> Result<(), DecoderError> {
+    fn visit(
+        &self,
+        index: usize,
+        invalid: &mut bool,
+        f: &mut impl FnMut(Header),
+    ) -> Result<(), DecoderError> {
         match index {
             0 => return Err(DecoderError::InvalidTableIndex),
             1..=61 => f(get_static(index)),
@@ -687,6 +718,9 @@ impl Table {
                     .entries
                     .get(index - 62)
                     .ok_or(DecoderError::InvalidTableIndex)?;
+                if self.invalid != 0 && entry.has_invalid_value() {
+                    *invalid = true;
+                }
                 f(entry.clone());
             }
         }
@@ -703,29 +737,38 @@ impl Table {
     }
 
     /// Combines the name of the entry at `index` with `value`, without
-    /// cloning the stored value.
-    fn get_with_value(&self, index: usize, value: Bytes) -> Result<Header, DecoderError> {
+    /// cloning the stored value, `invalid` is set for an invalid pseudo-header value.
+    fn get_with_value(
+        &self,
+        index: usize,
+        value: Bytes,
+        invalid: &mut bool,
+    ) -> Result<Header, DecoderError> {
         if index == 0 {
             return Err(DecoderError::InvalidTableIndex);
         }
 
         if index <= 61 {
-            return get_static(index).name().into_entry(value);
+            return get_static(index).name().decode_entry(value, invalid);
         }
 
         match self.entries.get(index - 62) {
-            Some(e) => e.name().into_entry(value),
+            Some(e) => e.name().decode_entry(value, invalid),
             None => Err(DecoderError::InvalidTableIndex),
         }
     }
 
-    fn insert(&mut self, entry: Header) {
+    /// Inserts an entry, its value is checked only if `may_be_invalid` is set.
+    fn insert(&mut self, entry: Header, may_be_invalid: bool) {
         let len = entry.len();
 
         self.reserve(len);
 
         if self.size + len <= self.max_size {
             self.size += len;
+            if may_be_invalid && entry.has_invalid_value() {
+                self.invalid += 1;
+            }
 
             // Track the entry, the copy does not pin the read buffer
             self.entries.push_front(entry.detach());
@@ -743,6 +786,7 @@ impl Table {
             match self.entries.pop_back() {
                 Some(last) => {
                     self.size -= last.len();
+                    self.forget_invalid(&last);
                 }
                 None => return,
             }
@@ -751,17 +795,21 @@ impl Table {
 
     fn consolidate(&mut self) {
         while self.size > self.max_size {
-            {
-                let Some(last) = self.entries.back() else {
-                    // Can never happen as the size of the table must reach
-                    // 0 by the time we've exhausted all elements.
-                    panic!("Size of table != 0, but no headers left!");
-                };
+            let Some(last) = self.entries.pop_back() else {
+                // Can never happen as the size of the table must reach
+                // 0 by the time we've exhausted all elements.
+                panic!("Size of table != 0, but no headers left!");
+            };
 
-                self.size -= last.len();
-            }
+            self.size -= last.len();
+            self.forget_invalid(&last);
+        }
+    }
 
-            self.entries.pop_back();
+    /// Updates the invalid entry count for an evicted entry.
+    fn forget_invalid(&mut self, entry: &Header) {
+        if self.invalid != 0 && entry.has_invalid_value() {
+            self.invalid -= 1;
         }
     }
 }
@@ -1232,7 +1280,7 @@ mod test {
         let res = de.decode(&mut buf, |_| {});
         assert!(matches!(res, Err(DecoderError::InvalidTableIndex)), "{res:?}");
         assert!(matches!(
-            de.table.get_with_value(0, Bytes::new()),
+            de.table.get_with_value(0, Bytes::new(), &mut false),
             Err(DecoderError::InvalidTableIndex)
         ));
     }
@@ -1264,11 +1312,11 @@ mod test {
         let mut de = Decoder::default();
         let first = Header::Path(ByteString::from("/first"));
         let last = Header::Path(ByteString::from("/last"));
-        de.table.insert(first.clone());
+        de.table.insert(first.clone(), false);
         for _ in 0..64 {
-            de.table.insert(Header::Path(ByteString::from("/other")));
+            de.table.insert(Header::Path(ByteString::from("/other")), false);
         }
-        de.table.insert(last.clone());
+        de.table.insert(last.clone(), false);
         let mut src = Bytes::from_static(&[0xbe, 0xff]);
         let mut headers = Vec::new();
         assert_eq!(

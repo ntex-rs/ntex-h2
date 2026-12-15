@@ -110,16 +110,22 @@ impl Header {
 
     /// Parses a header name and value.
     pub fn new(name: &Bytes, value: Bytes) -> Result<Header, DecoderError> {
+        Header::decode(name, value, &mut false)
+    }
+
+    /// Parses a header name and value, `invalid` is set if a `:authority`,
+    /// `:scheme`, `:path` or `:protocol` value has a control character, space or DEL.
+    pub(crate) fn decode(name: &Bytes, value: Bytes, invalid: &mut bool) -> Result<Header, DecoderError> {
         if name.is_empty() {
             return Err(DecoderError::NeedMore(NeedMore::UnexpectedEndOfStream));
         }
         if name[0] == b':' {
             match &name[1..] {
-                b"authority" => Ok(Header::Authority(ByteString::try_from(value)?)),
+                b"authority" => Ok(Header::Authority(pseudo_value(value, invalid)?)),
                 b"method" => Ok(Header::Method(Method::from_bytes(&value)?)),
-                b"scheme" => Ok(Header::Scheme(ByteString::try_from(value)?)),
-                b"path" => Ok(Header::Path(ByteString::try_from(value)?)),
-                b"protocol" => Ok(Header::Protocol(ByteString::try_from(value)?)),
+                b"scheme" => Ok(Header::Scheme(pseudo_value(value, invalid)?)),
+                b"path" => Ok(Header::Path(pseudo_value(value, invalid)?)),
+                b"protocol" => Ok(Header::Protocol(pseudo_value(value, invalid)?)),
                 b"status" => Ok(Header::Status(StatusCode::from_bytes(&value)?)),
                 _ => Err(DecoderError::InvalidPseudoheader),
             }
@@ -129,6 +135,18 @@ impl Header {
             let value = HeaderValue::from_shared(value)?;
 
             Ok(Header::Field { name, value })
+        }
+    }
+
+    /// Returns whether a `:authority`, `:scheme`, `:path` or `:protocol` value has
+    /// a control character, space or DEL, a block with it is malformed.
+    #[inline]
+    pub(crate) fn has_invalid_value(&self) -> bool {
+        match self {
+            Header::Authority(v) | Header::Scheme(v) | Header::Path(v) | Header::Protocol(v) => {
+                !is_valid_pseudo_value(v.as_bytes())
+            }
+            Header::Field { .. } | Header::Method(_) | Header::Status(_) => false,
         }
     }
 
@@ -335,16 +353,22 @@ impl From<Header> for Header<Option<HeaderName>> {
 impl Name<'_> {
     /// Combines this name with a decoded value.
     pub fn into_entry(self, value: Bytes) -> Result<Header, DecoderError> {
+        self.decode_entry(value, &mut false)
+    }
+
+    /// Combines this name with a decoded value, `invalid` is set if a `:authority`,
+    /// `:scheme`, `:path` or `:protocol` value has a control character, space or DEL.
+    pub(crate) fn decode_entry(self, value: Bytes, invalid: &mut bool) -> Result<Header, DecoderError> {
         match self {
             Name::Field(name) => Ok(Header::Field {
                 name: name.clone(),
                 value: HeaderValue::from_shared(value)?,
             }),
-            Name::Authority => Ok(Header::Authority(ByteString::try_from(value)?)),
+            Name::Authority => Ok(Header::Authority(pseudo_value(value, invalid)?)),
             Name::Method => Ok(Header::Method(Method::from_bytes(&value)?)),
-            Name::Scheme => Ok(Header::Scheme(ByteString::try_from(value)?)),
-            Name::Path => Ok(Header::Path(ByteString::try_from(value)?)),
-            Name::Protocol => Ok(Header::Protocol(ByteString::try_from(value)?)),
+            Name::Scheme => Ok(Header::Scheme(pseudo_value(value, invalid)?)),
+            Name::Path => Ok(Header::Path(pseudo_value(value, invalid)?)),
+            Name::Protocol => Ok(Header::Protocol(pseudo_value(value, invalid)?)),
             Name::Status => {
                 match StatusCode::from_bytes(&value) {
                     Ok(status) => Ok(Header::Status(status)),
@@ -366,5 +390,82 @@ impl Name<'_> {
             Name::Protocol => b":protocol",
             Name::Status => b":status",
         }
+    }
+}
+
+/// Converts a decoded `:authority`, `:scheme`, `:path` or `:protocol` value,
+/// `invalid` is set if it has a control character, space or DEL.
+///
+/// RFC 9113 §8.2.1 forbids NUL, CR, LF and surrounding whitespace in field values,
+/// and none of these pseudo-headers allows a space, so any of them is rejected.
+/// A value of visible ASCII needs no other check, it is valid UTF-8.
+#[inline]
+pub(crate) fn pseudo_value(value: Bytes, invalid: &mut bool) -> Result<ByteString, DecoderError> {
+    if is_visible_ascii(&value) {
+        // SAFETY: bytes 0x21..=0x7e are valid UTF-8
+        Ok(unsafe { ByteString::from_bytes_unchecked(value) })
+    } else {
+        let value = ByteString::try_from(value)?;
+        *invalid |= !is_valid_pseudo_value(value.as_bytes());
+        Ok(value)
+    }
+}
+
+const LO: u64 = u64::from_ne_bytes([0x01; 8]);
+const HI: u64 = u64::from_ne_bytes([0x80; 8]);
+
+/// Returns whether a pseudo-header value has no control character, space or DEL.
+pub(crate) fn is_valid_pseudo_value(value: &[u8]) -> bool {
+    // a high bit is set if a byte is below 0x21 or is 0x7f
+    all_words(value, |x| {
+        let del = x ^ (LO * 0x7f);
+        ((x.wrapping_sub(LO * 0x21) & !x) | (del.wrapping_sub(LO) & !del)) & HI
+    })
+}
+
+/// Returns whether all bytes are in 0x21..=0x7e.
+fn is_visible_ascii(value: &[u8]) -> bool {
+    // the subtraction sets a high bit for a byte below 0x21 or 0xff, the
+    // addition for 0x7f..=0xfe
+    all_words(value, |x| (x.wrapping_sub(LO * 0x21) | x.wrapping_add(LO)) & HI)
+}
+
+/// Returns whether `bad` is zero for all words of the value, `bad` must be
+/// zero for a word of `a` bytes.
+///
+/// The value is checked 8 bytes at a time, values are mostly shorter than a
+/// vectorized loop needs.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn all_words(value: &[u8], bad: impl Fn(u64) -> u64) -> bool {
+    #[inline(always)]
+    fn word(b: &[u8]) -> u64 {
+        u64::from_ne_bytes(b[..8].try_into().unwrap())
+    }
+    #[inline(always)]
+    fn half(b: &[u8]) -> u64 {
+        u64::from(u32::from_ne_bytes(b[..4].try_into().unwrap()))
+    }
+
+    let len = value.len();
+    if len >= 8 {
+        // the last word overlaps the previous one, there is no byte-wise tail
+        let mut acc = bad(word(&value[len - 8..]));
+        for chunk in value[..len - 1].as_chunks::<8>().0 {
+            acc |= bad(u64::from_ne_bytes(*chunk));
+        }
+        acc == 0
+    } else if len >= 4 {
+        bad(half(value) | (half(&value[len - 4..]) << 32)) == 0
+    } else if len > 0 {
+        // the first, middle and last bytes are all bytes of a shorter value,
+        // the rest of the word is filled with a valid byte
+        let x = u64::from(value[0])
+            | (u64::from(value[len / 2]) << 8)
+            | (u64::from(value[len - 1]) << 16)
+            | ((LO * u64::from(b'a')) << 24);
+        bad(x) == 0
+    } else {
+        true
     }
 }
