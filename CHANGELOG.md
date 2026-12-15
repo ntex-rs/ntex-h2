@@ -11,6 +11,15 @@
   end of stream, trailers or a reset. Before, the waiting stream stalled until
   its capacity timeout, or indefinitely without one
 
+* Keep waiting in the pool's `Client::ready()` without waking the next waiter
+  when a capacity notification arrives but another request has already taken
+  the capacity. Before, two waiters on a busy pool woke each other in a loop,
+  using a full CPU until a stream was released
+
+* Do not count closed, disconnecting or expired connections in the pool's
+  `Client::is_ready()`, `client()` replaces them. Before, a busy connection
+  that received `GOAWAY` kept `ready()` waiting until its streams finished
+
 ## [4.7.2] - 2026-12-07
 
 * Speed up HPACK encoding when a field such as `x-request-id` has many different
