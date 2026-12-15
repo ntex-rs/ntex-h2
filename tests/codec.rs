@@ -532,13 +532,13 @@ fn decoded_header_list_size_is_limited() {
     }
 }
 
-/// STATEMENT: Disabling the continuation-count limit allows a header block split into single-
+/// STATEMENT: A `usize::MAX` continuation-count limit allows a header block split into single-
 /// byte frames.
 ///
 /// HOW:
 /// - Build a request with 90 headers, placing its first byte in `Headers` and every remaining
 ///   byte in a separate `Continuation` frame.
-/// - Set `Codec::set_max_header_continuations` to zero and decode the entire sequence.
+/// - Set `Codec::set_max_header_continuations` to `usize::MAX` and decode the entire sequence.
 /// - Assert the method is `Method::GET`, all 90 headers are present, `x89` is `a`, and the
 ///   input buffer is empty.
 #[test]
@@ -556,7 +556,7 @@ fn many_small_continuation_frames() {
     }
 
     let codec = Codec::default();
-    codec.set_max_header_continuations(0);
+    codec.set_max_header_continuations(usize::MAX);
     match codec.decode(&mut buf) {
         Ok(Some(frame::Frame::Headers(hdrs))) => {
             assert_eq!(hdrs.pseudo().method, Some(Method::GET));
@@ -566,6 +566,44 @@ fn many_small_continuation_frames() {
         res => panic!("unexpected result: {res:?}"),
     }
     assert!(buf.is_empty());
+}
+
+/// STATEMENT: The continuation-count limit counts empty frames, and zero rejects any
+/// continuation frame.
+///
+/// HOW:
+/// - For limits 0 and 1, decode a `Headers` frame without `END_HEADERS` followed by as many empty
+///   `Continuation` frames as the limit and assert no frame is returned.
+/// - Decode one more empty `Continuation` frame and require
+///   `FrameContinuationError::MaxContinuations`.
+/// - With limit 0, assert a complete `Headers` frame still decodes.
+#[test]
+fn continuation_frame_limit() {
+    for limit in [0, 1] {
+        let codec = Codec::default();
+        codec.set_max_header_continuations(limit);
+
+        let mut buf = BytesMut::from(&raw_frame(1, 0, 1, &REQUEST_PSEUDO)[..]);
+        for _ in 0..limit {
+            buf.extend_from_slice(&raw_frame(9, 0, 1, &[]));
+        }
+        assert!(matches!(codec.decode(&mut buf), Ok(None)), "limit {limit}");
+
+        buf.extend_from_slice(&raw_frame(9, END_HEADERS, 1, &[]));
+        assert_eq!(
+            codec.decode(&mut buf).unwrap_err(),
+            FrameError::Continuation(frame::FrameContinuationError::MaxContinuations),
+            "limit {limit}"
+        );
+    }
+
+    let codec = Codec::default();
+    codec.set_max_header_continuations(0);
+    let mut buf = BytesMut::from(&raw_frame(1, END_HEADERS, 1, &REQUEST_PSEUDO)[..]);
+    assert!(matches!(
+        codec.decode(&mut buf),
+        Ok(Some(frame::Frame::Headers(_)))
+    ));
 }
 
 /// STATEMENT: Unknown header-frame flag bits do not appear in the decoded flags.

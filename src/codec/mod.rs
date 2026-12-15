@@ -137,6 +137,9 @@ impl Codec {
 
     /// Sets the maximum continuation frames for one header block.
     ///
+    /// Zero rejects any continuation frame, `usize::MAX` removes the count
+    /// limit. The block size is still limited by the maximum header list size.
+    ///
     /// The default is 5.
     pub fn set_max_header_continuations(&self, val: usize) {
         self.0.decoder_max_header_continuations.set(val);
@@ -369,16 +372,13 @@ impl Decoder for Codec {
                         ));
                     }
 
-                    let max_continuations = inner.decoder_max_header_continuations.get();
-                    if max_continuations > 0 {
-                        // Check count of continuation frames
-                        partial.count += 1;
-                        if partial.count > max_continuations {
-                            proto_err!(conn: "received excessive amount of CONTINUATION frames");
-                            return Err(frame::FrameError::Continuation(
-                                frame::FrameContinuationError::MaxContinuations,
-                            ));
-                        }
+                    // Empty frames are counted too, they do not grow the block
+                    partial.count += 1;
+                    if partial.count > inner.decoder_max_header_continuations.get() {
+                        proto_err!(conn: "received excessive amount of CONTINUATION frames");
+                        return Err(frame::FrameError::Continuation(
+                            frame::FrameContinuationError::MaxContinuations,
+                        ));
                     }
 
                     // Accumulate the header block, it is decoded once complete
