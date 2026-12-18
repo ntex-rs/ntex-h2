@@ -83,6 +83,11 @@ pub type WindowSize = u32;
 /// Encoded HTTP/2 frame header length in bytes.
 pub const HEADER_LEN: usize = 9;
 
+/// Payload size threshold below which frame headers and payloads are written
+/// together into the current `BytePages` page. Matches `ntex-bytes`'s
+/// `APPEND_COPY_LIMIT`.
+pub(crate) const SMALL_DATA_SIZE: usize = 4096;
+
 /// Decoded HTTP/2 frame.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Frame {

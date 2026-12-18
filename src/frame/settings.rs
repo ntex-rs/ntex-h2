@@ -1,6 +1,6 @@
 use std::fmt;
 
-use ntex_bytes::{BufMut, BytePages};
+use ntex_bytes::{BytePages, PageWriter};
 
 use crate::frame::{Frame, FrameError, FrameSize, Head, Kind, StreamId, util};
 
@@ -238,12 +238,13 @@ impl Settings {
         // Create & encode an appropriate frame head
         let head = Head::new(Kind::Settings, self.flags.into(), StreamId::zero());
         let payload_len = self.payload_len();
-        head.encode(payload_len, dst);
+        let mut writer = dst.writer();
+        writer.extend_from_slice(&head.to_bytes(payload_len));
 
         // Encode the settings
         self.for_each(|setting| {
             log::trace!("encoding setting; val={setting:?}");
-            setting.encode(dst);
+            setting.encode(&mut writer);
         });
     }
 
@@ -353,9 +354,9 @@ impl Setting {
         Setting::from_id(id, val)
     }
 
-    fn encode(self, dst: &mut BytePages) {
+    fn encode(self, dst: &mut PageWriter<'_>) {
         let (kind, val) = match self {
-            Setting::HeaderTableSize(v) => (1, v),
+            Setting::HeaderTableSize(v) => (1u16, v),
             Setting::EnablePush(v) => (2, v),
             Setting::MaxConcurrentStreams(v) => (3, v),
             Setting::InitialWindowSize(v) => (4, v),
@@ -363,9 +364,9 @@ impl Setting {
             Setting::MaxHeaderListSize(v) => (6, v),
             Setting::EnableConnectProtocol(v) => (8, v),
         };
-
-        dst.put_u16(kind);
-        dst.put_u32(val);
+        let k = kind.to_be_bytes();
+        let v = val.to_be_bytes();
+        dst.extend_from_slice(&[k[0], k[1], v[0], v[1], v[2], v[3]]);
     }
 }
 

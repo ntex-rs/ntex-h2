@@ -58,8 +58,10 @@ impl WindowUpdate {
             self.size_increment
         );
         let head = Head::new(Kind::WindowUpdate, 0, self.stream_id);
-        head.encode(4, dst);
-        dst.put_u32(self.size_increment);
+        let mut buf = [0u8; 13];
+        buf[..9].copy_from_slice(&head.to_bytes(4));
+        buf[9..].copy_from_slice(&self.size_increment.to_be_bytes());
+        dst.put_slice(&buf);
     }
 }
 

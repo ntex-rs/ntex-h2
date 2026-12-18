@@ -59,8 +59,10 @@ impl Reset {
             self.error_code
         );
         let head = Head::new(Kind::Reset, 0, self.stream_id);
-        head.encode(4, dst);
-        dst.put_u32(self.error_code.into());
+        let mut buf = [0u8; 13];
+        buf[..9].copy_from_slice(&head.to_bytes(4));
+        buf[9..].copy_from_slice(&u32::from(self.error_code).to_be_bytes());
+        dst.put_slice(&buf);
     }
 }
 

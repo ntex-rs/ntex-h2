@@ -448,6 +448,79 @@ fn reason_codes() {
     assert_eq!(unknown.to_string(), "unknown reason");
 }
 
+/// STATEMENT: `Data`, `GoAway`, and `Settings` frames encode and decode cleanly across payload
+/// size thresholds and `BytePages` page boundaries.
+///
+/// HOW:
+/// - Round-trip `Data` frames (unpadded and padded) with empty, 4096-byte, and 4097-byte
+///   payloads and verify payloads and flags.
+/// - Round-trip `GoAway` frames with empty, 4096-byte, and 4097-byte debug data and verify
+///   `last_stream_id`, `reason`, and `data`.
+/// - Pre-fill a `BytePages` buffer near its 8 KiB page boundary so encoding a multi-field
+///   `Settings` frame spills across pages, then decode the trailing frame and verify every field.
+#[test]
+fn data_goaway_and_settings_page_boundary_roundtrip() {
+    let codec = Codec::default();
+
+    for len in [0usize, 4096, 4097] {
+        let payload = Bytes::from(vec![0x5a; len]);
+
+        let mut unpadded = frame::Data::new(3.into(), payload.clone());
+        unpadded.set_end_stream();
+        let Some(Frame::Data(decoded)) = decode(encode(&codec, unpadded.into())).unwrap() else {
+            panic!("expected unpadded DATA for len={len}")
+        };
+        assert_eq!(decoded.stream_id(), 3);
+        assert!(decoded.is_end_stream());
+        assert_eq!(decoded.payload(), &payload);
+
+        let mut padded = frame::Data::new(5.into(), payload.clone());
+        padded.set_padded();
+        let Some(Frame::Data(decoded)) = decode(encode(&codec, padded.into())).unwrap() else {
+            panic!("expected padded DATA for len={len}")
+        };
+        assert_eq!(decoded.stream_id(), 5);
+        assert!(!decoded.is_end_stream());
+        assert_eq!(decoded.payload(), &payload);
+
+        let goaway = frame::GoAway::new(Reason::ENHANCE_YOUR_CALM)
+            .set_last_stream_id(7.into())
+            .set_data(payload.clone());
+        let Some(Frame::GoAway(decoded)) = decode(encode(&codec, goaway.into())).unwrap() else {
+            panic!("expected GOAWAY for len={len}")
+        };
+        assert_eq!(decoded.last_stream_id(), 7);
+        assert_eq!(decoded.reason(), Reason::ENHANCE_YOUR_CALM);
+        assert_eq!(decoded.data(), &payload);
+    }
+
+    // Spill SETTINGS across a BytePages page boundary
+    let mut settings = frame::Settings::default();
+    settings.set_enable_push(false);
+    settings.set_max_concurrent_streams(Some(64));
+    settings.set_initial_window_size(Some(131_072));
+    settings.set_max_frame_size(32_768);
+    settings.set_max_header_list_size(Some(16_384));
+    settings.set_enable_connect_protocol(Some(1));
+
+    let prefix_len = 8192 - 12;
+    let mut pages = BytePages::default();
+    pages.extend_from_slice(&vec![0u8; prefix_len]);
+    codec.encode(settings.into(), &mut pages).unwrap();
+
+    let all = pages.freeze();
+    let tail = BytesMut::copy_from_slice(&all[prefix_len..]);
+    let Some(Frame::Settings(decoded)) = decode(tail).unwrap() else {
+        panic!("expected SETTINGS after page boundary")
+    };
+    assert_eq!(decoded.is_push_enabled(), Some(false));
+    assert_eq!(decoded.max_concurrent_streams(), Some(64));
+    assert_eq!(decoded.initial_window_size(), Some(131_072));
+    assert_eq!(decoded.max_frame_size(), Some(32_768));
+    assert_eq!(decoded.max_header_list_size(), Some(16_384));
+    assert_eq!(decoded.is_extended_connect_protocol_enabled(), Some(true));
+}
+
 /// STATEMENT: Frame decoding errors map to the expected protocol reasons and have nonempty
 /// display text.
 ///

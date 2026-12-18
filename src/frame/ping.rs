@@ -78,8 +78,10 @@ impl Ping {
         let flags = if self.ack { ACK_FLAG } else { 0 };
         let head = Head::new(Kind::Ping, flags, StreamId::zero());
 
-        head.encode(sz, dst);
-        dst.put_slice(&self.payload);
+        let mut buf = [0u8; 17];
+        buf[..9].copy_from_slice(&head.to_bytes(sz));
+        buf[9..].copy_from_slice(&self.payload);
+        dst.put_slice(&buf);
     }
 }
 

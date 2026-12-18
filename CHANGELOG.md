@@ -1,5 +1,14 @@
 # Changes
 
+## [4.9.0] - 2026-12-18
+
+* Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and
+  `BytePages::put_slices` for HPACK/Huffman and HTTP/2 frame encoding
+  (`HEADERS`/`CONTINUATION`, `DATA`, `SETTINGS`, `GOAWAY`, `PING`,
+  `RST_STREAM`, `WINDOW_UPDATE`). Cached shared header blocks are written
+  directly into `BytePages` without copying through the thread-local header
+  buffer
+
 ## [4.8.0] - 2026-12-16
 
 * Drop a pending publish handler once the connection is closed, even if the

@@ -1521,18 +1521,38 @@ impl StreamData {
         log::trace!("{_tag}: {id:?} sending {size} out of {} bytes", self.len());
 
         if size >= self.len() {
-            Head::new(Kind::Data, u8::from(eof), id).encode(size, dst);
+            let head = Head::new(Kind::Data, u8::from(eof), id).to_bytes(size);
             match &mut self.0 {
-                Either::Left(b) => dst.append(mem::take(b)),
-                Either::Right(pages) => pages.move_to(dst),
+                Either::Left(b) if b.is_empty() => {
+                    dst.extend_from_slice(&head);
+                }
+                Either::Left(b) if b.len() <= frame::SMALL_DATA_SIZE => {
+                    dst.put_slices(&[&head, b]);
+                    *b = Bytes::new();
+                }
+                Either::Left(b) => {
+                    dst.extend_from_slice(&head);
+                    dst.append(mem::take(b));
+                }
+                Either::Right(pages) => {
+                    dst.extend_from_slice(&head);
+                    pages.move_to(dst);
+                }
             }
             true
         } else {
-            Head::new(Kind::Data, 0, id).encode(size, dst);
-
+            let head = Head::new(Kind::Data, 0, id).to_bytes(size);
             match &mut self.0 {
-                Either::Left(b) => dst.append(b.split_to(size)),
+                Either::Left(b) if size <= frame::SMALL_DATA_SIZE => {
+                    dst.put_slices(&[&head, &b[..size]]);
+                    b.advance_to(size);
+                }
+                Either::Left(b) => {
+                    dst.extend_from_slice(&head);
+                    dst.append(b.split_to(size));
+                }
                 Either::Right(pages) => {
+                    dst.extend_from_slice(&head);
                     while let Some(mut page) = pages.take() {
                         let len = cmp::min(size, page.len());
                         size -= len;
@@ -1567,5 +1587,76 @@ fn pseudo_name(pseudo: &PseudoHeaders) -> Option<&'static str> {
         Some("status")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ntex_bytes::{BytePages, Bytes, BytesMut};
+    use ntex_codec::Decoder;
+
+    use super::*;
+    use crate::{Codec, frame::Frame};
+
+    /// STATEMENT: `StreamData::encode` frames `Bytes` payloads across the small-data copy
+    /// threshold for both complete and split sends without corrupting payload bytes or flags.
+    ///
+    /// HOW:
+    /// - Encode payloads of 0, 13, 4096, and 4097 bytes as complete frames with `eof = true` and
+    ///   verify decoded payload and `END_STREAM`.
+    /// - Encode a 6000-byte payload split into chunks of 1000, 4096, and 904 bytes (covering both
+    ///   the `put_slices` + `advance_to` path and the `append` + `split_to` path on a second
+    ///   9000-byte payload split at 4097 bytes), verifying exact reassembly and `END_STREAM` only
+    ///   on the final frame.
+    #[test]
+    fn stream_data_encode_small_and_large_frames() {
+        let codec = Codec::default();
+        let id = StreamId::from(1);
+
+        for len in [0usize, 13, frame::SMALL_DATA_SIZE, frame::SMALL_DATA_SIZE + 1] {
+            let payload = Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+            let mut data = StreamData::from(payload.clone());
+            let mut dst = BytePages::default();
+            assert!(data.encode("test", id, len, true, &mut dst));
+            assert!(data.is_empty());
+
+            let mut wire = BytesMut::copy_from_slice(dst.freeze());
+            let Some(Frame::Data(frm)) = codec.decode(&mut wire).unwrap() else {
+                panic!("expected DATA frame for len={len}")
+            };
+            assert!(frm.is_end_stream());
+            assert_eq!(frm.payload(), &payload);
+            assert!(wire.is_empty());
+        }
+
+        // Split sends covering both `<= SMALL_DATA_SIZE` (`advance_to`) and `> SMALL_DATA_SIZE` (`split_to`)
+        for (total, chunks) in [
+            (6000usize, &[1000usize, frame::SMALL_DATA_SIZE, 904][..]),
+            (9000usize, &[frame::SMALL_DATA_SIZE + 1, 4903][..]),
+        ] {
+            let expected: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+            let mut data = StreamData::from(Bytes::from(expected.clone()));
+            let mut dst = BytePages::default();
+
+            for (idx, &chunk) in chunks.iter().enumerate() {
+                let is_last = idx + 1 == chunks.len();
+                let done = data.encode("test", id, chunk, true, &mut dst);
+                assert_eq!(done, is_last);
+            }
+            assert!(data.is_empty());
+
+            let mut wire = BytesMut::copy_from_slice(dst.freeze());
+            let mut reassembled = Vec::new();
+            for (idx, &chunk) in chunks.iter().enumerate() {
+                let Some(Frame::Data(frm)) = codec.decode(&mut wire).unwrap() else {
+                    panic!("expected DATA chunk {idx}")
+                };
+                assert_eq!(frm.payload().len(), chunk);
+                assert_eq!(frm.is_end_stream(), idx + 1 == chunks.len());
+                reassembled.extend_from_slice(frm.payload());
+            }
+            assert!(wire.is_empty());
+            assert_eq!(reassembled, expected);
+        }
     }
 }

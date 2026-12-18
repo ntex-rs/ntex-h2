@@ -1,4 +1,4 @@
-use std::{cell::Cell, cell::RefCell, cmp, rc::Rc};
+use std::{cell::Cell, cell::RefCell, rc::Rc};
 
 use ntex_bytes::{BytePages, Bytes, BytesMut};
 use ntex_codec::{Decoder, Encoder};
@@ -394,11 +394,6 @@ impl Decoder for Codec {
                         return Err(frame::FrameError::Continuation(
                             frame::FrameContinuationError::MaxLeftoverSize,
                         ));
-                    }
-                    if partial.buf.capacity() - partial.buf.len() < fragment.len() {
-                        // `reserve` allocates the exact size, grow geometrically
-                        // to keep the total copying linear
-                        partial.buf.reserve(cmp::max(fragment.len(), partial.buf.len()));
                     }
                     partial.buf.extend_from_slice(fragment);
 
