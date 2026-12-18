@@ -139,13 +139,24 @@ impl Data {
     /// Encode the data frame into the `dst` buffer.
     pub(crate) fn encode(self, dst: &mut BytePages) {
         if self.flags.is_padded() {
-            self.head().encode(self.payload.len() + 1, dst);
-            // pad length
-            dst.extend_from_slice(&[0]);
+            let head = self.head().to_bytes(self.payload.len() + 1);
+            if self.payload.len() <= super::SMALL_DATA_SIZE {
+                dst.put_slices(&[&head, &[0], &self.payload]);
+            } else {
+                dst.put_slices(&[&head, &[0]]);
+                dst.append(self.payload);
+            }
         } else {
-            self.head().encode(self.payload.len(), dst);
+            let head = self.head().to_bytes(self.payload.len());
+            if self.payload.is_empty() {
+                dst.extend_from_slice(&head);
+            } else if self.payload.len() <= super::SMALL_DATA_SIZE {
+                dst.put_slices(&[&head, &self.payload]);
+            } else {
+                dst.extend_from_slice(&head);
+                dst.append(self.payload);
+            }
         }
-        dst.append(self.payload);
     }
 }
 

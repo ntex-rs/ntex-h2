@@ -1,6 +1,6 @@
 use std::fmt;
 
-use ntex_bytes::{BufMut, BytePages, Bytes};
+use ntex_bytes::{BytePages, Bytes};
 
 use crate::frame::{self, FrameError, Head, Kind, Reason, StreamId};
 
@@ -90,11 +90,17 @@ impl GoAway {
     /// Encodes the frame, including the frame header.
     pub fn encode(self, dst: &mut BytePages) {
         log::trace!("encoding GO_AWAY; code={:?}", self.error_code);
-        let head = Head::new(Kind::GoAway, 0, StreamId::zero());
-        head.encode(8 + self.data.len(), dst);
-        dst.put_u32(self.last_stream_id.into());
-        dst.put_u32(self.error_code.into());
-        dst.append(self.data);
+        let head = Head::new(Kind::GoAway, 0, StreamId::zero()).to_bytes(8 + self.data.len());
+        let last_id = u32::from(self.last_stream_id).to_be_bytes();
+        let error_code = u32::from(self.error_code).to_be_bytes();
+        if self.data.is_empty() {
+            dst.put_slices(&[&head, &last_id, &error_code]);
+        } else if self.data.len() <= frame::SMALL_DATA_SIZE {
+            dst.put_slices(&[&head, &last_id, &error_code, &self.data]);
+        } else {
+            dst.put_slices(&[&head, &last_id, &error_code]);
+            dst.append(self.data);
+        }
     }
 }
 

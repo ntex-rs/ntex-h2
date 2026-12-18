@@ -1,6 +1,6 @@
 use std::{cell::RefCell, cmp, fmt, rc::Rc};
 
-use ntex_bytes::{BytePages, ByteString, Bytes, BytesMut};
+use ntex_bytes::{BytePages, ByteString, Bytes, BytesMut, SpareWriter};
 use ntex_http::{HeaderMap, HeaderName, Method, StatusCode, header};
 
 use crate::hpack;
@@ -603,32 +603,46 @@ fn encode_block(
     dst: &mut BytePages,
     max_size: usize,
 ) {
+    if let Fields::Shared(map) = fields {
+        // the cache key has only `:status`
+        debug_assert!(
+            pseudo.method.is_none()
+                && pseudo.scheme.is_none()
+                && pseudo.authority.is_none()
+                && pseudo.path.is_none()
+                && pseudo.protocol.is_none()
+        );
+        if let Some(block) = encoder.cached_shared(map, pseudo.status, max_size) {
+            let frame_head = head.to_bytes(block.len());
+            dst.put_slices(&[&frame_head, block]);
+            return;
+        }
+    }
+
     HDRS_BUF.with(|buf| {
         let mut b = buf.borrow_mut();
         let hpack = &mut b;
         hpack.clear();
 
-        // reserve space for the frame head, so a block that fits
+        // encode hpack, reserving space for the frame head so a block that fits
         // a single frame is copied to `dst` at once
-        hpack.extend_from_slice(&[0; HEADER_LEN]);
-
-        // encode hpack
-        encoder.encode_size_updates(hpack);
         match fields {
             Fields::Shared(map) => {
-                // the cache key has only `:status`
-                debug_assert!(
-                    pseudo.method.is_none()
-                        && pseudo.scheme.is_none()
-                        && pseudo.authority.is_none()
-                        && pseudo.path.is_none()
-                        && pseudo.protocol.is_none()
-                );
+                {
+                    let mut w = hpack.spare_writer(HEADER_LEN);
+                    w.extend_from_slice(&[0; HEADER_LEN]);
+                    encoder.encode_size_updates(&mut w);
+                }
                 encoder.encode_shared(map, pseudo.status, hpack, |encoder, dst| {
                     encode_fields(pseudo, map, encoder, dst);
                 });
             }
-            Fields::Ref(map) => encode_fields(pseudo, map, encoder, hpack),
+            Fields::Ref(map) => {
+                let mut w = hpack.spare_writer(HEADER_LEN);
+                w.extend_from_slice(&[0; HEADER_LEN]);
+                encoder.encode_size_updates(&mut w);
+                encode_fields(pseudo, map, encoder, &mut w);
+            }
         }
 
         let block_len = hpack.len() - HEADER_LEN;
@@ -636,6 +650,7 @@ fn encode_block(
             hpack[..HEADER_LEN].copy_from_slice(&head.to_bytes(block_len));
             dst.extend_from_slice(hpack);
         } else {
+            let mut writer = dst.writer();
             let mut head = head;
             let mut start = HEADER_LEN;
             loop {
@@ -643,14 +658,14 @@ fn encode_block(
 
                 // encode the header payload
                 if hpack.len() > end {
-                    Head::new(head.kind(), head.flag() ^ END_HEADERS, head.stream_id())
-                        .encode(max_size, dst);
-                    dst.extend_from_slice(&hpack[start..end]);
+                    let frame_head = Head::new(head.kind(), head.flag() ^ END_HEADERS, head.stream_id())
+                        .to_bytes(max_size);
+                    writer.put_slices(&[&frame_head, &hpack[start..end]]);
                     head = Head::new(Kind::Continuation, END_HEADERS, head.stream_id());
                     start = end;
                 } else {
-                    head.encode(end - start, dst);
-                    dst.extend_from_slice(&hpack[start..end]);
+                    let frame_head = head.to_bytes(end - start);
+                    writer.put_slices(&[&frame_head, &hpack[start..end]]);
                     break;
                 }
             }
@@ -668,7 +683,7 @@ fn encode_fields(
     pseudo: &PseudoHeaders,
     fields: &HeaderMap,
     encoder: &mut hpack::Encoder,
-    dst: &mut BytesMut,
+    dst: &mut SpareWriter<'_>,
 ) {
     use crate::hpack::header::HeaderRef;
 
@@ -915,6 +930,103 @@ mod tests {
                 assert!(value_len < 16_384 || b[16_384 + 9 + 3] == Kind::Continuation as u8);
             }
         }
+    }
+
+    /// STATEMENT: A cached shared header block writes directly to `BytePages` without touching
+    /// `HDRS_BUF` when it fits `max_size`, and falls back to `CONTINUATION` splitting when
+    /// `max_size` is smaller than the cached block.
+    ///
+    /// HOW:
+    /// - Warm the shared block cache for `:status 200` and `content-type: application/grpc` so
+    ///   the cached block is two bytes long.
+    /// - Clear `HDRS_BUF`, encode once with `max_size = 16_384`, and verify `HDRS_BUF` stays
+    ///   empty while the emitted frame matches `Fields::Ref`.
+    /// - Encode again with `max_size = 1` and verify the output matches `Fields::Ref` and emits
+    ///   a `Kind::Headers` frame followed by `Kind::Continuation`.
+    #[test]
+    fn encode_headers_shared_cache_fast_path_and_split() {
+        let mut fields = HeaderMap::new();
+        fields.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+        let shared = Rc::new(fields.clone());
+        let pseudo = PseudoHeaders::response(StatusCode::OK);
+        let id = StreamId::from(5);
+
+        let mut enc_ref = hpack::Encoder::default();
+        let mut enc_shared = hpack::Encoder::default();
+
+        // Warm dynamic table and block cache (1st inserts, 2nd caches)
+        for _ in 0..2 {
+            encode_headers_ref(
+                id,
+                &pseudo,
+                Fields::Ref(&fields),
+                false,
+                &mut enc_ref,
+                &mut BytePages::default(),
+                16_384,
+            );
+            encode_headers_ref(
+                id,
+                &pseudo,
+                Fields::Shared(&shared),
+                false,
+                &mut enc_shared,
+                &mut BytePages::default(),
+                16_384,
+            );
+        }
+
+        // Fast path: cached block fits max_size, HDRS_BUF is not touched
+        HDRS_BUF.with(|b| b.borrow_mut().clear());
+        let mut by_shared = BytePages::default();
+        encode_headers_ref(
+            id,
+            &pseudo,
+            Fields::Shared(&shared),
+            true,
+            &mut enc_shared,
+            &mut by_shared,
+            16_384,
+        );
+        assert!(HDRS_BUF.with(|b| b.borrow().is_empty()));
+
+        let mut by_ref = BytePages::default();
+        encode_headers_ref(
+            id,
+            &pseudo,
+            Fields::Ref(&fields),
+            true,
+            &mut enc_ref,
+            &mut by_ref,
+            16_384,
+        );
+        assert_eq!(by_shared.freeze(), by_ref.freeze());
+
+        // Split path: max_size smaller than the 2-byte cached block
+        let mut split_shared = BytePages::default();
+        encode_headers_ref(
+            id,
+            &pseudo,
+            Fields::Shared(&shared),
+            false,
+            &mut enc_shared,
+            &mut split_shared,
+            1,
+        );
+        let mut split_ref = BytePages::default();
+        encode_headers_ref(
+            id,
+            &pseudo,
+            Fields::Ref(&fields),
+            false,
+            &mut enc_ref,
+            &mut split_ref,
+            1,
+        );
+        let split_shared = split_shared.freeze();
+        assert_eq!(split_shared, split_ref.freeze());
+        assert_eq!(split_shared[3], Kind::Headers as u8);
+        assert_eq!(split_shared[10 + 3], Kind::Continuation as u8);
     }
 
     fn pool_len() -> usize {

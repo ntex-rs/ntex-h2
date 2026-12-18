@@ -1,4 +1,6 @@
-use ntex_bytes::{BufMut, Bytes, BytesMut, SpareWriter};
+use std::mem::MaybeUninit;
+
+use ntex_bytes::{Bytes, BytesMut, SpareWriter};
 
 mod table;
 
@@ -201,9 +203,24 @@ fn decode_long(acc: u64, bits: u32) -> Option<(u16, u32)> {
     None
 }
 
-pub(super) fn encode(src: &[u8], dst: &mut BytesMut) {
+/// Returns the Huffman-encoded length in bytes of `src`.
+pub(super) fn encoded_len(src: &[u8]) -> usize {
+    let mut bits: u64 = 0;
+    for &b in src {
+        bits += ENCODE_TABLE[b as usize].0 as u64;
+    }
+    usize::try_from(bits.div_ceil(8)).expect("huffman output length exceeds usize")
+}
+
+/// Huffman-encodes `src` into `dst` and returns the number of bytes written.
+///
+/// # Panics
+///
+/// Panics if `dst.len()` is smaller than the encoded length of `src`.
+pub(super) fn encode_into(src: &[u8], dst: &mut [MaybeUninit<u8>]) -> usize {
     let mut bits: u64 = 0;
     let mut bits_left = 40;
+    let mut written = 0;
 
     for &b in src {
         let (nbits, code) = ENCODE_TABLE[b as usize];
@@ -212,7 +229,8 @@ pub(super) fn encode(src: &[u8], dst: &mut BytesMut) {
         bits_left -= nbits;
 
         while bits_left <= 32 {
-            dst.put_u8((bits >> 32) as u8);
+            dst[written].write((bits >> 32) as u8);
+            written += 1;
 
             bits <<= 8;
             bits_left += 8;
@@ -222,8 +240,21 @@ pub(super) fn encode(src: &[u8], dst: &mut BytesMut) {
     if bits_left != 40 {
         // This writes the EOS token
         bits |= (1 << bits_left) - 1;
-        dst.put_u8((bits >> 32) as u8);
+        dst[written].write((bits >> 32) as u8);
+        written += 1;
     }
+
+    written
+}
+
+#[cfg(test)]
+pub(super) fn encode(src: &[u8], dst: &mut BytesMut) {
+    let len = encoded_len(src);
+    let mut out = dst.spare_writer(len);
+    let written = encode_into(src, out.spare_capacity_mut());
+    debug_assert_eq!(written, len);
+    // SAFETY: `encode_into` wrote `written` initialized bytes to the start of `spare_capacity_mut()`.
+    unsafe { out.advance(written) };
 }
 
 #[cfg(test)]

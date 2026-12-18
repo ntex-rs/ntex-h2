@@ -1,6 +1,6 @@
 [package]
 name = "ntex-h2"
-version = "4.8.0"
+version = "4.9.0"
 license = "MIT OR Apache-2.0"
 authors = ["Nikolay Kim <fafhrd91@gmail.com>"]
 description = "An HTTP/2 client and server"
@@ -23,7 +23,7 @@ trace = []
 features = []
 
 [dependencies]
-ntex-bytes = "1.16"
+ntex-bytes = "1.18"
 ntex-codec = "2.0"
 ntex-dispatcher = "4.5"
 ntex-error = "3.1"

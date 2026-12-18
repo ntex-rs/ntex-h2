@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use ntex_bytes::{BufMut, BytesMut};
+use ntex_bytes::{BytesMut, SpareWriter};
 use ntex_http::{HeaderMap, StatusCode, header::HeaderName};
 
 use super::{Header, header::HeaderRef, huffman, table::Index, table::Table};
@@ -107,7 +107,8 @@ impl Encoder {
     where
         I: IntoIterator<Item = Header<Option<HeaderName>>>,
     {
-        self.encode_size_updates(dst);
+        let mut dst = dst.spare_writer(0);
+        self.encode_size_updates(&mut dst);
 
         let mut last = None;
 
@@ -116,7 +117,7 @@ impl Encoder {
                 // The header has an associated name. In which case, try to
                 // index it in the table.
                 Ok(header) => {
-                    let index = self.encode_indexed(header.as_ref(), dst);
+                    let index = self.encode_indexed(header.as_ref(), &mut dst);
 
                     // The table does not change until the next named header,
                     // so the index stays valid for the nameless values.
@@ -131,14 +132,14 @@ impl Encoder {
                 // as the previous entry.
                 Err(value) => match last.as_ref() {
                     Some(LastName::Index(idx)) => {
-                        encode_not_indexed(*idx, value.as_ref(), value.is_sensitive(), dst);
+                        encode_not_indexed(*idx, value.as_ref(), value.is_sensitive(), &mut dst);
                     }
                     Some(LastName::Literal(header)) => {
                         encode_not_indexed2(
                             header.name().as_slice(),
                             value.as_ref(),
                             value.is_sensitive(),
-                            dst,
+                            &mut dst,
                         );
                     }
                     None => {
@@ -153,7 +154,7 @@ impl Encoder {
     ///
     /// Must be called once at the start of each header block encoded
     /// with `encode_ref`.
-    pub(crate) fn encode_size_updates(&mut self, dst: &mut BytesMut) {
+    pub(crate) fn encode_size_updates(&mut self, dst: &mut SpareWriter<'_>) {
         match self.size_update.take() {
             Some(SizeUpdate::One(val)) => {
                 self.table.resize(val);
@@ -169,6 +170,23 @@ impl Encoder {
         }
     }
 
+    /// Returns the cached header block of a shared header map when no dynamic
+    /// table size update is pending and the block fits in `max_size`.
+    pub(crate) fn cached_shared(
+        &mut self,
+        fields: &Rc<HeaderMap>,
+        status: Option<StatusCode>,
+        max_size: usize,
+    ) -> Option<&[u8]> {
+        if self.size_update.is_some() {
+            return None;
+        }
+        let version = self.table.version();
+        self.blocks
+            .get(fields, status, version)
+            .filter(|block| block.len() <= max_size)
+    }
+
     /// Encodes the header block of a shared header map into `dst`.
     ///
     /// `encode` encodes the block, the block may also contain pseudo headers,
@@ -181,7 +199,7 @@ impl Encoder {
         dst: &mut BytesMut,
         encode: F,
     ) where
-        F: FnOnce(&mut Self, &mut BytesMut),
+        F: FnOnce(&mut Self, &mut SpareWriter<'_>),
     {
         let version = self.table.version();
         if let Some(block) = self.blocks.get(fields, status, version) {
@@ -190,7 +208,10 @@ impl Encoder {
         }
 
         let start = dst.len();
-        encode(self, dst);
+        {
+            let mut w = dst.spare_writer(0);
+            encode(self, &mut w);
+        }
         // a block that changed the table could never match, keep the slot
         if self.table.version() == version {
             self.blocks.insert(fields, status, version, &dst[start..]);
@@ -199,12 +220,12 @@ impl Encoder {
 
     /// Encodes a borrowed header into `dst`.
     #[inline]
-    pub(crate) fn encode_ref(&mut self, header: HeaderRef<'_>, dst: &mut BytesMut) {
+    pub(crate) fn encode_ref(&mut self, header: HeaderRef<'_>, dst: &mut SpareWriter<'_>) {
         self.encode_indexed(header, dst);
     }
 
     #[inline]
-    fn encode_indexed(&mut self, header: HeaderRef<'_>, dst: &mut BytesMut) -> Index {
+    fn encode_indexed(&mut self, header: HeaderRef<'_>, dst: &mut SpareWriter<'_>) -> Index {
         let index = self.table.index(header);
         encode_header(index, header, dst);
         index
@@ -260,8 +281,12 @@ enum LastName {
     Literal(Header),
 }
 
+/// Maximum input length whose Huffman encoding always fits in a one-byte
+/// 7-bit HPACK integer prefix (`33 * 30 / 8 = 123.75 < 127`).
+const SHORT_STR_MAX: usize = 33;
+
 #[inline]
-fn encode_header(index: Index, header: HeaderRef<'_>, dst: &mut BytesMut) {
+fn encode_header(index: Index, header: HeaderRef<'_>, dst: &mut SpareWriter<'_>) {
     match index {
         Index::Indexed(idx) => {
             encode_int(idx, 7, 0x80, dst);
@@ -272,7 +297,7 @@ fn encode_header(index: Index, header: HeaderRef<'_>, dst: &mut BytesMut) {
         Index::Inserted(_) => {
             assert!(!header.is_sensitive());
 
-            dst.put_u8(0b0100_0000);
+            dst.push(0b0100_0000);
 
             encode_str(header.name().as_slice(), dst);
             encode_str(header.value_slice(), dst);
@@ -300,12 +325,12 @@ impl Default for Encoder {
     }
 }
 
-fn encode_size_update(val: usize, dst: &mut BytesMut) {
+fn encode_size_update(val: usize, dst: &mut SpareWriter<'_>) {
     encode_int(val, 5, 0b0010_0000, dst);
 }
 
 #[inline]
-fn encode_not_indexed(name: usize, value: &[u8], sensitive: bool, dst: &mut BytesMut) {
+fn encode_not_indexed(name: usize, value: &[u8], sensitive: bool, dst: &mut SpareWriter<'_>) {
     if sensitive {
         encode_int(name, 4, 0b10000, dst);
     } else {
@@ -315,74 +340,51 @@ fn encode_not_indexed(name: usize, value: &[u8], sensitive: bool, dst: &mut Byte
     encode_str(value, dst);
 }
 
-fn encode_not_indexed2(name: &[u8], value: &[u8], sensitive: bool, dst: &mut BytesMut) {
+fn encode_not_indexed2(name: &[u8], value: &[u8], sensitive: bool, dst: &mut SpareWriter<'_>) {
     if sensitive {
-        dst.put_u8(0b10000);
+        dst.push(0b10000);
     } else {
-        dst.put_u8(0);
+        dst.push(0);
     }
 
     encode_str(name, dst);
     encode_str(value, dst);
 }
 
-fn encode_str(val: &[u8], dst: &mut BytesMut) {
+fn encode_str(val: &[u8], dst: &mut SpareWriter<'_>) {
     if val.is_empty() {
         // Write an empty string
-        dst.put_u8(0);
+        dst.push(0);
+    } else if val.len() <= SHORT_STR_MAX {
+        let max_len = (val.len() * 30).div_ceil(8);
+        dst.reserve(1 + max_len);
+        let spare = dst.spare_capacity_mut();
+        let huff_len = huffman::encode_into(val, &mut spare[1..]);
+        debug_assert!(encode_int_one_byte(huff_len, 7));
+        spare[0].write(0x80 | huff_len as u8);
+        // SAFETY: `spare[0]` and `spare[1..1 + huff_len]` were initialized above.
+        unsafe { dst.advance(1 + huff_len) };
     } else {
-        let idx = position(dst);
-
-        // Push a placeholder byte for the length header
-        dst.put_u8(0);
-
-        // Encode with huffman
-        huffman::encode(val, dst);
-
-        let huff_len = position(dst) - (idx + 1);
-
-        if encode_int_one_byte(huff_len, 7) {
-            // Write the string head
-            dst[idx] = 0x80 | huff_len as u8;
-        } else {
-            // Write the head to a placeholder
-            const PLACEHOLDER_LEN: usize = 8;
-            let mut buf = [0u8; PLACEHOLDER_LEN];
-
-            let head_len = {
-                let mut head_dst = &mut buf[..];
-                encode_int(huff_len, 7, 0x80, &mut head_dst);
-                PLACEHOLDER_LEN - head_dst.remaining_mut()
-            };
-
-            // This is just done to reserve space in the destination
-            dst.put_slice(&buf[1..head_len]);
-
-            // Shift the header forward
-            for i in 0..huff_len {
-                let src_i = idx + 1 + (huff_len - (i + 1));
-                let dst_i = idx + head_len + (huff_len - (i + 1));
-                dst[dst_i] = dst[src_i];
-            }
-
-            // Copy in the head
-            for i in 0..head_len {
-                dst[idx + i] = buf[i];
-            }
-        }
+        let huff_len = huffman::encoded_len(val);
+        encode_int(huff_len, 7, 0x80, dst);
+        dst.reserve(huff_len);
+        let written = huffman::encode_into(val, dst.spare_capacity_mut());
+        debug_assert_eq!(written, huff_len);
+        // SAFETY: `encode_into` initialized `written` bytes at the start of `spare_capacity_mut()`.
+        unsafe { dst.advance(written) };
     }
 }
 
 /// Encode an integer into the given destination buffer
 #[inline]
-fn encode_int<B: BufMut>(
+fn encode_int(
     value: usize,       // The integer to encode
     prefix_bits: usize, // The number of bits in the prefix
     first_byte: u8,     // The base upon which to start encoding the int
-    dst: &mut B,
+    dst: &mut SpareWriter<'_>,
 ) {
     if encode_int_one_byte(value, prefix_bits) {
-        dst.put_u8(first_byte | value as u8);
+        dst.push(first_byte | value as u8);
     } else {
         encode_int_multi(value, prefix_bits, first_byte, dst);
     }
@@ -390,30 +392,26 @@ fn encode_int<B: BufMut>(
 
 #[cold]
 #[inline(never)]
-fn encode_int_multi<B: BufMut>(mut value: usize, prefix_bits: usize, first_byte: u8, dst: &mut B) {
+fn encode_int_multi(mut value: usize, prefix_bits: usize, first_byte: u8, dst: &mut SpareWriter<'_>) {
     let low = (1 << prefix_bits) - 1;
 
     value -= low;
 
-    dst.put_u8(first_byte | low as u8);
+    dst.push(first_byte | low as u8);
 
     while value >= 128 {
-        dst.put_u8(0b1000_0000 | value as u8);
+        dst.push(0b1000_0000 | value as u8);
 
         value >>= 7;
     }
 
-    dst.put_u8(value as u8);
+    dst.push(value as u8);
 }
 
 /// Returns true if the in the int can be fully encoded in the first byte.
 #[inline]
 fn encode_int_one_byte(value: usize, prefix_bits: usize) -> bool {
     value < (1 << prefix_bits) - 1
-}
-
-fn position(buf: &BytesMut) -> usize {
-    buf.len()
 }
 
 #[cfg(test)]
@@ -1006,7 +1004,7 @@ mod test {
         assert_eq!(Some(SizeUpdate::One(1_912_930_560)), encoder.size_update);
 
         let mut dst = BytesMut::with_capacity(6);
-        encoder.encode_size_updates(&mut dst);
+        encoder.encode_size_updates(&mut dst.spare_writer(0));
         assert_eq!([63, 225, 129, 148, 144, 7], &dst[..]);
     }
 
@@ -1052,26 +1050,29 @@ mod test {
             let expected = encode(&mut owned, hdrs);
 
             let mut dst = BytesMut::new();
-            borrowed.encode_size_updates(&mut dst);
-            borrowed.encode_ref(HeaderRef::Method(&Method::GET), &mut dst);
-            borrowed.encode_ref(HeaderRef::Scheme(&scheme), &mut dst);
-            borrowed.encode_ref(HeaderRef::Authority(&authority), &mut dst);
-            borrowed.encode_ref(HeaderRef::Path(&path), &mut dst);
-            borrowed.encode_ref(HeaderRef::Status(&status), &mut dst);
-            borrowed.encode_ref(
-                HeaderRef::Field {
-                    name: &name,
-                    value: &value,
-                },
-                &mut dst,
-            );
-            borrowed.encode_ref(
-                HeaderRef::Field {
-                    name: &auth,
-                    value: &secret,
-                },
-                &mut dst,
-            );
+            {
+                let mut w = dst.spare_writer(0);
+                borrowed.encode_size_updates(&mut w);
+                borrowed.encode_ref(HeaderRef::Method(&Method::GET), &mut w);
+                borrowed.encode_ref(HeaderRef::Scheme(&scheme), &mut w);
+                borrowed.encode_ref(HeaderRef::Authority(&authority), &mut w);
+                borrowed.encode_ref(HeaderRef::Path(&path), &mut w);
+                borrowed.encode_ref(HeaderRef::Status(&status), &mut w);
+                borrowed.encode_ref(
+                    HeaderRef::Field {
+                        name: &name,
+                        value: &value,
+                    },
+                    &mut w,
+                );
+                borrowed.encode_ref(
+                    HeaderRef::Field {
+                        name: &auth,
+                        value: &secret,
+                    },
+                    &mut w,
+                );
+            }
 
             assert_eq!(expected, dst, "round={round}");
         }
@@ -1215,6 +1216,47 @@ mod test {
         }
     }
 
+    /// STATEMENT: `encode_str` handles empty strings, the `SHORT_STR_MAX` worst-case Huffman
+    /// expansion, and multi-byte length prefixes at and above 127 encoded bytes.
+    ///
+    /// HOW:
+    /// - Encode an empty slice, 33 worst-case 30-bit bytes (124-byte output), 34 bytes with
+    ///   exact 127-byte output, 34 worst-case bytes (128-byte output), 34 ASCII bytes
+    ///   (single-byte length on the long path), and 300 ASCII bytes.
+    /// - Check each encoded length prefix (one-byte vs two-byte varint) and verify
+    ///   `huffman::decode` recovers every original payload byte for byte.
+    #[test]
+    fn test_encode_str_huffman_boundaries() {
+        let mut exact_127 = vec![0x0au8; 33];
+        exact_127.push(0x09); // 33 * 30 + 24 = 1014 bits -> 127 bytes
+
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"", &[0x00]),
+            (&[0x0au8; 33], &[0x80 | 124]),
+            (&exact_127, &[0xff, 0x00]),
+            (&[0x0au8; 34], &[0xff, 0x01]),
+            (&[b'a'; 34], &[0x80 | 22]),
+            (&[b'a'; 300], &[0xff, 188 - 127]),
+        ];
+
+        for (input, expected_prefix) in cases {
+            let mut dst = BytesMut::new();
+            encode_str(input, &mut dst.spare_writer(0));
+            assert_eq!(
+                &dst[..expected_prefix.len()],
+                *expected_prefix,
+                "len={}",
+                input.len()
+            );
+            if input.is_empty() {
+                assert_eq!(dst.len(), 1);
+            } else {
+                let decoded = huff_decode(&dst[expected_prefix.len()..]);
+                assert_eq!(&decoded[..], *input, "len={}", input.len());
+            }
+        }
+    }
+
     /// Encodes a shared block like `encode_block`, counting encodings in `calls`.
     fn shared(
         e: &mut Encoder,
@@ -1223,7 +1265,7 @@ mod test {
         calls: &Cell<usize>,
     ) -> BytesMut {
         let mut dst = BytesMut::with_capacity(1024);
-        e.encode_size_updates(&mut dst);
+        e.encode_size_updates(&mut dst.spare_writer(0));
         e.encode_shared(fields, status, &mut dst, |e, dst| {
             calls.set(calls.get() + 1);
             if let Some(ref status) = status {
