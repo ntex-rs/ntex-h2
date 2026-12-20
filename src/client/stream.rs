@@ -46,7 +46,11 @@ impl Inflight {
     }
 
     fn push(&mut self, item: Message) {
-        self.last |= matches!(
+        // the response is complete, a later failure only affects the send side
+        if self.last {
+            return;
+        }
+        self.last = matches!(
             item.kind(),
             MessageKind::Headers { eof: true, .. } | MessageKind::Eof(_) | MessageKind::Disconnect(_)
         );

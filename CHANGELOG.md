@@ -35,6 +35,10 @@
   `SimpleClient::force_close()` or a lost peer, the client stayed ready and
   opened streams whose headers were never sent
 
+* Keep `None` final for a client `RecvStream`. Before, a connection failure
+  after the response completed, while the request body was still open, made a
+  later `recv()` return `Disconnect`
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and

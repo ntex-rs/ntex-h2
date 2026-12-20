@@ -5343,6 +5343,38 @@ mod tests {
         assert_eq!(headers, [frame::StreamId::from(1)]);
     }
 
+    /// STATEMENT: `RecvStream` ends with `None` after the final response message, and a
+    /// connection failure while the request body is still open does not publish more messages.
+    ///
+    /// HOW:
+    /// - Send a request with an open body and inject a `Headers` response with `END_STREAM`.
+    /// - Verify `recv()` returns the headers, then `None`.
+    /// - Close the peer, wait until the client is closed, and verify `recv()` still returns
+    ///   `None` instead of `Disconnect`.
+    #[ntex::test]
+    async fn test_recv_stream_ends_after_final_message() {
+        let (client, srv) = window_client(1024).await;
+        let codec = Codec::default();
+        let (_snd, rcv) = client
+            .send(Method::POST, "/".into(), HeaderMap::default(), false)
+            .await
+            .unwrap();
+        srv.write(peer_frame(&codec, response(rcv.id(), 200, None, true)));
+
+        let msg = rcv.recv().await.unwrap();
+        assert!(
+            matches!(msg.kind(), h2::MessageKind::Headers { eof: true, .. }),
+            "{msg:?}"
+        );
+        assert!(rcv.recv().await.is_none());
+
+        srv.close().await;
+        sleep(Millis(50)).await;
+        assert!(client.is_closed());
+        let msg = rcv.recv().await;
+        assert!(msg.is_none(), "{msg:?}");
+    }
+
     /// STATEMENT: A force-closed client refuses new requests before its io stops, and a request
     /// waiting for a stream slot fails at once.
     ///
