@@ -146,7 +146,7 @@ impl SimpleClient {
     /// The reserved stream is counted by [`active_streams`](Self::active_streams)
     /// until the reservation is dropped or the request's stream is closed.
     /// Returns `None` if the peer's concurrent stream limit is reached, or the
-    /// connection is failed or disconnecting.
+    /// connection is failed, closing or disconnecting.
     ///
     /// Graceful disconnect waits for outstanding reservations, a reserved
     /// stream can be opened after [`close`](Self::close) is called. A
@@ -164,8 +164,8 @@ impl SimpleClient {
     /// Returns whether the connection can open another stream.
     ///
     /// Readiness depends on the active stream count and the peer's concurrency
-    /// setting. A failed or disconnecting connection is not ready, like for
-    /// [`reserve`](Self::reserve) and [`ready`](Self::ready).
+    /// setting. A failed, closing or disconnecting connection is not ready, like
+    /// for [`reserve`](Self::reserve) and [`ready`](Self::ready).
     pub fn is_ready(&self) -> bool {
         self.0.con.is_ready()
     }
@@ -175,7 +175,7 @@ impl SimpleClient {
     ///
     /// The stream is not reserved, another request can take it first, use
     /// [`reserve`](Self::reserve) to keep it. Fails if the connection is
-    /// failed or disconnecting.
+    /// failed, closing or disconnecting.
     pub async fn ready(&self) -> Result<(), Error<OperationError>> {
         self.0.con.ready().await
     }
@@ -189,6 +189,10 @@ impl SimpleClient {
 
     #[inline]
     /// Closes the connection immediately.
+    ///
+    /// New requests, and requests waiting for a stream, fail at once with
+    /// [`OperationError::Disconnected`]. Open streams fail once the connection
+    /// is closed.
     pub fn force_close(&self) {
         self.0.con.close();
     }

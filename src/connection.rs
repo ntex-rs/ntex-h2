@@ -227,8 +227,11 @@ impl Connection {
         self.0.flags.get()
     }
 
+    /// Closes the connection, new streams are refused at once.
     pub(crate) fn close(&self) {
         self.0.io.close();
+        // waiters fail now instead of when the io stops
+        self.0.readiness.borrow_mut().clear();
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -321,6 +324,9 @@ impl Connection {
             .contains(ConnectionFlags::DISCONNECT_WHEN_READY)
         {
             Err(Error::new(OperationError::Disconnecting, self.service()))
+        } else if !self.0.io.is_active() {
+            // a closing io does not send frames
+            Err(Error::new(OperationError::Disconnected, self.service()))
         } else {
             Ok(())
         }
@@ -544,8 +550,8 @@ impl Connection {
     }
 
     /// Returns whether a local stream can be opened without waiting, the
-    /// connection is not failed or disconnecting and the stream limit is not
-    /// reached.
+    /// connection is not failed, closing or disconnecting and the stream limit
+    /// is not reached.
     ///
     /// Checks the same state as `check_error_with_disconnect()` without
     /// creating an error.
@@ -561,6 +567,7 @@ impl Connection {
                 .flags
                 .get()
                 .contains(ConnectionFlags::DISCONNECT_WHEN_READY)
+            && self.0.io.is_active()
             && self.can_create_new_stream()
     }
 
@@ -607,7 +614,8 @@ impl Connection {
         eof: bool,
     ) -> Result<Stream, Error<OperationError>> {
         self.check_error()?;
-        if self.is_closed() {
+        // a closing io does not send frames
+        if !self.0.io.is_active() {
             return Err(Error::new(OperationError::Disconnected, self.service()));
         }
         // the peer does not process new streams after GOAWAY
@@ -5333,6 +5341,57 @@ mod tests {
             })
             .collect();
         assert_eq!(headers, [frame::StreamId::from(1)]);
+    }
+
+    /// STATEMENT: A force-closed client refuses new requests before its io stops, and a request
+    /// waiting for a stream slot fails at once.
+    ///
+    /// HOW:
+    /// - Limit the client to two streams with peer `Settings`, reserve one, open stream 1 and
+    ///   poll a `ready()` call to pending.
+    /// - Call `force_close()` and, without yielding to the dispatcher, verify the pending
+    ///   `ready()` and the reservation's `send()` fail with `Disconnected`.
+    /// - With the reserved slot released, verify `is_ready()` is `false`, `reserve()` returns
+    ///   `None`, `send()` fails with `Disconnected` and `is_closed()` is still `false`.
+    #[ntex::test]
+    async fn test_force_close_refuses_new_requests() {
+        use std::{future::Future, future::poll_fn, pin::pin, task::Poll};
+
+        let (client, srv) = window_client(1024).await;
+        let codec = Codec::default();
+        let mut settings = frame::Settings::default();
+        settings.set_max_concurrent_streams(Some(2));
+        srv.write(peer_frame(&codec, settings));
+        sleep(Millis(50)).await;
+
+        let held = client.reserve().unwrap();
+        let (_s1, _r1) = client
+            .send(Method::GET, "/".into(), HeaderMap::default(), true)
+            .await
+            .unwrap();
+        let mut ready = pin!(client.ready());
+        assert!(poll_fn(|cx| Poll::Ready(ready.as_mut().poll(cx).is_pending())).await);
+
+        client.force_close();
+        let res = poll_fn(|cx| Poll::Ready(ready.as_mut().poll(cx))).await;
+        assert!(
+            matches!(&res, Poll::Ready(Err(err)) if matches!(**err, h2::OperationError::Disconnected)),
+            "{res:?}"
+        );
+        let err = held
+            .send(Method::GET, "/".into(), HeaderMap::default(), true)
+            .unwrap_err();
+        assert!(matches!(&*err, h2::OperationError::Disconnected), "{err:?}");
+        assert_eq!(client.active_streams(), 1);
+
+        assert!(!client.is_ready());
+        assert!(client.reserve().is_none());
+        let err = client
+            .send(Method::GET, "/".into(), HeaderMap::default(), true)
+            .await
+            .unwrap_err();
+        assert!(matches!(&*err, h2::OperationError::Disconnected), "{err:?}");
+        assert!(!client.is_closed());
     }
 
     /// STATEMENT: A dropped wait for a stream slot removes its queued sender, and a live waiter
