@@ -50,6 +50,11 @@
 * Do not copy the next payload page when a `DATA` frame ends exactly at a page
   boundary
 
+* Treat `204` and `304` responses like responses to `HEAD`: ignore
+  `content-length` and reset the stream on body data. Before, a `304` with
+  `content-length` ended by an empty `DATA` frame failed, a `204` with
+  `content-length` was rejected, and a body was passed to the caller
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and
