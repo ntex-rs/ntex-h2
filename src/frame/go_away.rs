@@ -34,6 +34,9 @@ impl GoAway {
 
     #[must_use]
     /// Sets the opaque debug data.
+    ///
+    /// [`Codec`](crate::Codec) truncates debug data that does not fit the
+    /// peer's maximum frame size.
     pub fn set_data<T>(mut self, data: T) -> Self
     where
         Bytes: From<T>,

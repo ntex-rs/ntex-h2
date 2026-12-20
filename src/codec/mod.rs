@@ -436,8 +436,9 @@ impl Encoder for Codec {
 
         match item {
             Frame::Data(v) => {
-                // Ensure that the payload is not greater than the max frame.
-                let len = v.payload().len();
+                // Ensure that the payload is not greater than the max frame,
+                // the pad length octet is part of the payload.
+                let len = v.payload().len() + usize::from(v.is_padded());
                 if len > inner.encoder_max_frame_size.get() as usize {
                     return Err(error::EncoderError::MaxSizeExceeded);
                 }
@@ -450,7 +451,14 @@ impl Encoder for Codec {
             Frame::Settings(v) => {
                 v.encode(buf);
             }
-            Frame::GoAway(v) => {
+            Frame::GoAway(mut v) => {
+                // debug data is diagnostic only, truncate it so the frame fits
+                // and the peer still gets the error code (RFC 9113 §6.8)
+                let max = inner.encoder_max_frame_size.get() as usize - 8;
+                if v.data().len() > max {
+                    let data = v.data().slice(..max);
+                    v = v.set_data(data);
+                }
                 v.encode(buf);
             }
             Frame::Ping(v) => {

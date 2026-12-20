@@ -245,6 +245,57 @@ fn read_goaway_with_debug_data() {
     assert_eq!(&**data.data(), b"too_many_pings");
 }
 
+/// STATEMENT: Encoded frames fit the peer's maximum frame size: a padded `Data` frame counts
+/// its pad length octet, and `GoAway` debug data is truncated.
+///
+/// HOW:
+/// - Encode padded `Data` frames of 16,384 and 16,383 payload bytes under the default
+///   16,384-byte limit; assert `EncoderError::MaxSizeExceeded` for the first and that the
+///   second decodes with the same codec.
+/// - Encode a `GoAway` with 16,384 bytes of debug data; assert it decodes with the same
+///   codec, keeps its reason and last stream identifier, and its debug data is the first
+///   16,376 bytes.
+#[test]
+fn write_frames_within_max_frame_size() {
+    let codec = Codec::default();
+    let encode = |frm: frame::Frame| {
+        let mut dst = ntex_bytes::BytePages::default();
+        codec
+            .encode(frm, &mut dst)
+            .map(|()| BytesMut::copy_from_slice(dst.freeze()))
+    };
+
+    for (len, fits) in [(16_384, false), (16_383, true)] {
+        let mut frm = frame::Data::new(1.into(), vec![b'x'; len].into());
+        frm.set_padded();
+        match encode(frm.into()) {
+            Ok(mut buf) => {
+                assert!(fits, "{len} bytes are encoded");
+                let Some(frame::Frame::Data(frm)) = codec.decode(&mut buf).unwrap() else {
+                    panic!("expected DATA frame")
+                };
+                assert_eq!(frm.payload().len(), len);
+            }
+            Err(err) => {
+                assert!(!fits, "{len} bytes are rejected");
+                assert_eq!(err, ntex_h2::EncoderError::MaxSizeExceeded);
+            }
+        }
+    }
+
+    let data: Vec<u8> = (0..16_384).map(|i| i as u8).collect();
+    let frm = frame::GoAway::new(frame::Reason::PROTOCOL_ERROR)
+        .set_last_stream_id(3.into())
+        .set_data(data.clone());
+    let mut buf = encode(frm.into()).unwrap();
+    let Some(frame::Frame::GoAway(frm)) = codec.decode(&mut buf).unwrap() else {
+        panic!("expected GOAWAY frame")
+    };
+    assert_eq!(frm.reason(), frame::Reason::PROTOCOL_ERROR);
+    assert_eq!(frm.last_stream_id(), 3);
+    assert_eq!(&**frm.data(), &data[..16_376]);
+}
+
 /// STATEMENT: A large request header set survives encoding and decoding across continuation
 /// frames.
 ///
