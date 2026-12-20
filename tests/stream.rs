@@ -601,6 +601,70 @@ async fn server_response_state_errors() {
     ));
 }
 
+/// STATEMENT: Server response methods panic on an informational status, which cannot be a
+/// final response (RFC 9113 §8.1), and send nothing for it.
+///
+/// HOW:
+/// - In the server handler, call `send_response` with `100` and `send_response_shared` with
+///   `103` under `catch_unwind` and record the panic messages, then send a `200` response.
+/// - Assert both calls panicked with a message naming the status, and the client's first
+///   message is the `200` response that ends the stream.
+#[ntex::test]
+async fn server_response_informational_status_panics() {
+    fn panic_message<T: std::fmt::Debug>(f: impl FnOnce() -> T) -> String {
+        match panic::catch_unwind(panic::AssertUnwindSafe(f)) {
+            Ok(res) => format!("no panic: {res:?}"),
+            Err(err) => *err.downcast::<String>().unwrap(),
+        }
+    }
+
+    let (cli, srv) = IoTest::create();
+    cli.remote_buffer_cap(1024 * 1024);
+    srv.remote_buffer_cap(1024 * 1024);
+
+    let panics = Rc::new(RefCell::new(Vec::new()));
+    let panics2 = panics.clone();
+    ntex::rt::spawn(async move {
+        let _ = server::Server::new(move |msg: Message| {
+            let panics = panics2.clone();
+            async move {
+                if matches!(msg.kind, MessageKind::Headers { .. }) {
+                    let stream = msg.stream();
+                    let hdrs = Rc::new(HeaderMap::new());
+                    let mut panics = panics.borrow_mut();
+                    panics.push(panic_message(|| {
+                        stream.send_response(StatusCode::CONTINUE, HeaderMap::new(), true)
+                    }));
+                    panics.push(panic_message(|| {
+                        stream.send_response_shared(StatusCode::EARLY_HINTS, &hdrs, false)
+                    }));
+                    let _ = stream.send_response(StatusCode::OK, HeaderMap::new(), true);
+                }
+                Ok::<_, ()>(())
+            }
+        })
+        .run(Io::new(srv, SharedCfg::default()))
+        .await;
+    });
+
+    let client = SimpleClient::new(Io::new(cli, SharedCfg::default()), false, "localhost".into());
+    let (_snd, rcv) = request(&client, Method::GET, true).await;
+    let kind = next(&rcv).await;
+    assert_eq!(
+        *panics.borrow(),
+        [
+            "Status 100 Continue is not a final status",
+            "Status 103 Early Hints is not a final status"
+        ]
+    );
+    match kind {
+        MessageKind::Headers {
+            pseudo, eof: true, ..
+        } => assert_eq!(pseudo.status, Some(StatusCode::OK)),
+        kind => panic!("unexpected message: {kind:?}"),
+    }
+}
+
 /// STATEMENT: Response headers can be sent from a borrowed map without modifying it.
 ///
 /// HOW:
