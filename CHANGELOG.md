@@ -14,6 +14,10 @@
   stream limit, and wake queued requests when a pool connection is closed
   locally. Before, these requests waited until another stream ended
 
+* Remove the queued wake of a dropped `SimpleClient::send()` or `ready()` call
+  waiting for a stream slot. Before, each dropped call kept an entry until a
+  stream was released, so retries on a full connection grew memory
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and

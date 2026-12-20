@@ -458,8 +458,12 @@ impl Connection {
                 } else {
                     let (tx, rx) = self.0.pool.channel();
                     self.0.readiness.borrow_mut().push_back(tx);
-                    let waiter = ReadyWaiter { rx, state: &self.0 };
-                    if poll_fn(|cx| waiter.rx.poll_recv(cx)).await.is_ok() {
+                    let waiter = ReadyWaiter {
+                        rx: Some(rx),
+                        state: &self.0,
+                    };
+                    let rx = waiter.rx.as_ref().unwrap();
+                    if poll_fn(|cx| rx.poll_recv(cx)).await.is_ok() {
                         woken = true;
                         continue;
                     }
@@ -1577,17 +1581,24 @@ impl Drop for ConnectionState {
     }
 }
 
-/// Passes the wake up to the next waiter if the woken waiter is dropped.
+/// Passes the wake up to the next waiter if the woken waiter is dropped,
+/// and removes the queued sender of a cancelled waiter.
 struct ReadyWaiter<'a> {
-    rx: pool::Receiver<()>,
+    rx: Option<pool::Receiver<()>>,
     state: &'a ConnectionState,
 }
 
 impl Drop for ReadyWaiter<'_> {
     fn drop(&mut self) {
-        let mut cx = Context::from_waker(Waker::noop());
-        if let Poll::Ready(Ok(())) = self.rx.poll_recv(&mut cx) {
-            self.state.wake_waiters(1);
+        let rx = self.rx.take().unwrap();
+        match rx.poll_recv(&mut Context::from_waker(Waker::noop())) {
+            Poll::Pending => {
+                // mark the queued sender cancelled before pruning it
+                drop(rx);
+                self.state.readiness.borrow_mut().retain(|tx| !tx.is_canceled());
+            }
+            Poll::Ready(Ok(())) => self.state.wake_waiters(1),
+            Poll::Ready(Err(_)) => (),
         }
     }
 }
@@ -5258,6 +5269,49 @@ mod tests {
         let (ready, sent) = ntex::util::join(ready, ntex::time::timeout(Millis(1_000), send)).await;
         ready.unwrap();
         let (_s3, r3) = sent.expect("queued request stalled").unwrap();
+        assert_eq!(r3.id(), frame::StreamId::from(3));
+    }
+
+    /// STATEMENT: A dropped wait for a stream slot removes its queued sender, and a live waiter
+    /// still gets the released slot.
+    ///
+    /// HOW:
+    /// - Limit the client to one concurrent stream with peer `Settings` and open stream 1.
+    /// - Poll a `send()` to pending, then poll 100 `send()` and 100 `ready()` futures to
+    ///   pending and drop them; verify only the live sender stays in `readiness`.
+    /// - Close stream 1 and verify the live `send()` opens stream 3.
+    #[ntex::test]
+    async fn test_dropped_ready_waiters_are_removed() {
+        use std::{future::Future, future::poll_fn, pin::pin, task::Poll};
+
+        let (client, srv) = window_client(1024).await;
+        let enc = Codec::default();
+        let mut settings = frame::Settings::default();
+        settings.set_max_concurrent_streams(Some(1));
+        srv.write(peer_frame(&enc, settings));
+        sleep(Millis(50)).await;
+
+        let (s1, r1) = client
+            .send(Method::GET, "/".into(), HeaderMap::default(), true)
+            .await
+            .unwrap();
+        let con = s1.stream().0.con.0.clone();
+
+        let mut live = pin!(client.send(Method::GET, "/".into(), HeaderMap::default(), true));
+        assert!(poll_fn(|cx| Poll::Ready(live.as_mut().poll(cx).is_pending())).await);
+        for _ in 0..100 {
+            let mut send = pin!(client.send(Method::GET, "/".into(), HeaderMap::default(), true));
+            assert!(poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx).is_pending())).await);
+            let mut ready = pin!(client.ready());
+            assert!(poll_fn(|cx| Poll::Ready(ready.as_mut().poll(cx).is_pending())).await);
+        }
+        assert_eq!(con.readiness.borrow().len(), 1);
+
+        srv.write(peer_frame(&enc, response(r1.id(), 200, None, true)));
+        let (_s3, r3) = ntex::time::timeout(Millis(1_000), live)
+            .await
+            .expect("queued request stalled")
+            .unwrap();
         assert_eq!(r3.id(), frame::StreamId::from(3));
     }
 
