@@ -500,6 +500,11 @@ impl Connection {
         } else {
             log::trace!("{}: Not all streams are closed, set disconnect flag", self.tag());
         }
+
+        // a disconnecting connection does not count toward the pool's connection limit
+        if !flags.contains(ConnectionFlags::DISCONNECT_WHEN_READY) {
+            self.0.notify_capacity();
+        }
     }
 
     // `async fn` would store the arguments twice, as captures and as locals
@@ -1410,7 +1415,6 @@ impl RecvHalfConnection {
             stream.set_go_away(reason);
         }
         Connection(self.0.clone()).disconnect_when_ready();
-        self.0.notify_capacity();
         streams
     }
 

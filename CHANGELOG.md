@@ -10,6 +10,10 @@
   `SimpleClient::ready()` does not use it. Before, a request queued behind a
   `ready()` call could wait forever
 
+* Wake every queued pool request that can proceed when the peer raises its
+  stream limit, and wake queued requests when a pool connection is closed
+  locally. Before, these requests waited until another stream ended
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and

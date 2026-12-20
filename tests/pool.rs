@@ -480,6 +480,82 @@ async fn disconnecting_connection_wakes_waiters() {
     assert_eq!(pool.stat_total_connections(), 2);
 }
 
+/// STATEMENT: A full connection closed locally no longer counts toward the connection limit, so
+/// a queued acquisition is woken and opens a replacement connection.
+///
+/// HOW:
+/// - Reserve the only stream of a single-connection pool and poll `client` to pending.
+/// - Call `close` on the connection while the reservation keeps it open, and assert the pool is
+///   ready.
+/// - Assert the queued acquisition completes with a second connection instead of stalling.
+#[ntex::test]
+async fn closed_connection_wakes_waiters() {
+    let peers = Peers::default();
+    let (p, s) = (peers.clone(), settings(Some(1)));
+    let pool = Client::builder("localhost")
+        .connection_limit(1)
+        .connector(async move |_| connect(&p, &s))
+        .build(SharedCfg::default());
+    let client = pool.client().await.unwrap();
+    wait_for_stream_limit(&client, 1).await;
+    let _reservation = client.reserve().unwrap();
+    assert!(!pool.is_ready());
+
+    let mut waiting = Box::pin(pool.client());
+    poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+
+    client.close();
+    assert!(pool.is_ready());
+    let selected = timeout(Millis(1_000), waiting)
+        .await
+        .expect("acquisition stalled")
+        .unwrap();
+    assert_ne!(selected.id(), client.id());
+    assert_eq!(pool.stat_total_connections(), 2);
+}
+
+/// STATEMENT: A stream limit increase that frees several slots wakes a queued request for each
+/// slot.
+///
+/// HOW:
+/// - Lower the stream limit of a single-connection pool to zero and poll two `send` futures to
+///   pending.
+/// - Raise the limit to two with one settings notification.
+/// - Assert both requests complete on the original connection without opening another one.
+#[ntex::test]
+async fn stream_limit_increase_wakes_queued_requests() {
+    let peers = Peers::default();
+    let (p, s) = (peers.clone(), settings(Some(1)));
+    let pool = Client::builder("localhost")
+        .connection_limit(1)
+        .connector(async move |_| connect(&p, &s))
+        .build(SharedCfg::default());
+    let client = pool.client().await.unwrap();
+    peers.borrow()[0].write(encode(settings(Some(0))));
+    wait_for_stream_limit(&client, 0).await;
+
+    let mut first = Box::pin(pool.send(Method::GET, "/".into(), HeaderMap::new(), true));
+    let mut second = Box::pin(pool.send(Method::GET, "/".into(), HeaderMap::new(), true));
+    poll_fn(|cx| {
+        assert!(first.as_mut().poll(cx).is_pending());
+        assert!(second.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+
+    peers.borrow()[0].write(encode(settings(Some(2))));
+    let (first, second) =
+        ntex::util::join(timeout(Millis(1_000), first), timeout(Millis(1_000), second)).await;
+    let _first = first.expect("first request stalled").unwrap();
+    let _second = second.expect("second request stalled").unwrap();
+    assert_eq!(client.active_streams(), 2);
+    assert_eq!(pool.stat_total_connections(), 1);
+}
+
 /// STATEMENT: Without a peer stream limit, the configured pool stream limit determines
 /// connection selection.
 ///
