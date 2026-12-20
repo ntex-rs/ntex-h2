@@ -25,6 +25,11 @@
 
 * Do not publish empty `DATA` frames that do not end the stream
 
+* Do not open a reserved stream past a stream limit the peer lowered after the
+  reservation. `StreamReservation::send()` fails with
+  `LocalReset(REFUSED_STREAM)` instead, and the request can be retried with
+  `SimpleClient::send()`
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and

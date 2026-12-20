@@ -149,7 +149,9 @@ impl SimpleClient {
     /// connection is failed or disconnecting.
     ///
     /// Graceful disconnect waits for outstanding reservations, a reserved
-    /// stream can be opened after [`close`](Self::close) is called.
+    /// stream can be opened after [`close`](Self::close) is called. A
+    /// reservation does not hold a stream if the peer lowers its limit, see
+    /// [`StreamReservation::send`].
     pub fn reserve(&self) -> Option<StreamReservation> {
         if self.0.con.reserve_stream() {
             Some(StreamReservation(Some(self.clone())))
@@ -285,6 +287,11 @@ pub struct StreamReservation(Option<SimpleClient>);
 
 impl StreamReservation {
     /// Opens the reserved stream and sends request headers to the peer.
+    ///
+    /// Fails with [`OperationError::LocalReset`] and `REFUSED_STREAM` if the
+    /// peer lowered its concurrent stream limit and the open streams reach it.
+    /// The request is not sent and can be retried with
+    /// [`SimpleClient::send`], which waits for a free stream.
     pub fn send(
         mut self,
         method: Method,

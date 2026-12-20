@@ -596,6 +596,8 @@ impl Connection {
     /// Opens a stream using a reservation.
     ///
     /// Reserved stream can be opened while graceful disconnect is in progress.
+    /// Fails with `LocalReset(REFUSED_STREAM)` if the peer lowered its stream
+    /// limit below the open streams.
     pub(crate) fn send_reserved_request(
         &self,
         authority: ByteString,
@@ -611,6 +613,20 @@ impl Connection {
         // the peer does not process new streams after GOAWAY
         if let Some(reason) = self.0.go_away.get() {
             return Err(Error::new(ConnectionError::GoAway(reason), self.service()));
+        }
+        // the peer may lower its limit after the reservation (RFC 9113 §5.1.2)
+        if let Some(max) = self.0.local_max_concurrent_streams.get()
+            && self
+                .0
+                .active_local_streams
+                .get()
+                .saturating_sub(self.0.reserved_streams.get())
+                >= max
+        {
+            return Err(Error::new(
+                OperationError::LocalReset(frame::Reason::REFUSED_STREAM),
+                self.service(),
+            ));
         }
         let stream = self.open_stream(authority, method, path, headers, eof)?;
         self.0
@@ -5270,6 +5286,53 @@ mod tests {
         ready.unwrap();
         let (_s3, r3) = sent.expect("queued request stalled").unwrap();
         assert_eq!(r3.id(), frame::StreamId::from(3));
+    }
+
+    /// STATEMENT: A reservation is not opened past a stream limit the peer lowered after it was
+    /// made, per RFC 9113 §5.1.2, and a reservation within the limit still opens.
+    ///
+    /// HOW:
+    /// - Reserve two streams, then lower the peer limit to one with `Settings`.
+    /// - Send the first reservation and verify it opens stream 1.
+    /// - Send the second and verify it fails with `LocalReset(REFUSED_STREAM)`, its slot is
+    ///   released, and the client wrote `Headers` only for stream 1.
+    #[ntex::test]
+    async fn test_reservation_respects_lowered_peer_limit() {
+        let (client, srv) = window_client(1024).await;
+        let codec = Codec::default();
+        let first = client.reserve().unwrap();
+        let second = client.reserve().unwrap();
+        let mut settings = frame::Settings::default();
+        settings.set_max_concurrent_streams(Some(1));
+        srv.write(peer_frame(&codec, settings));
+        sleep(Millis(50)).await;
+        let _ = client_frames(&srv, &codec);
+
+        let (_s1, r1) = first
+            .send(Method::GET, "/".into(), HeaderMap::default(), true)
+            .unwrap();
+        assert_eq!(r1.id(), frame::StreamId::from(1));
+        let err = second
+            .send(Method::GET, "/".into(), HeaderMap::default(), true)
+            .unwrap_err();
+        assert!(
+            matches!(
+                &*err,
+                h2::OperationError::LocalReset(frame::Reason::REFUSED_STREAM)
+            ),
+            "{err:?}"
+        );
+        assert_eq!(client.active_streams(), 1);
+
+        sleep(Millis(50)).await;
+        let headers: Vec<_> = client_frames(&srv, &codec)
+            .into_iter()
+            .filter_map(|frm| match frm {
+                frame::Frame::Headers(hdrs) => Some(hdrs.stream_id()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headers, [frame::StreamId::from(1)]);
     }
 
     /// STATEMENT: A dropped wait for a stream slot removes its queued sender, and a live waiter
