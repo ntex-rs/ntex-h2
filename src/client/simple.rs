@@ -245,8 +245,9 @@ impl SimpleClient {
     ///
     /// The callback is called when a client-initiated stream is released,
     /// when the peer changes its maximum concurrent stream count, and when
-    /// the connection fails or is closed. It runs inside the connection's
-    /// dispatcher, so it should only schedule work, for example wake a task.
+    /// the connection starts disconnecting, fails or is closed. It runs inside
+    /// the connection's dispatcher or the call that closes the connection, so
+    /// it should only schedule work, for example wake a task.
     /// Setting a new callback replaces the previous one. The callback must
     /// not hold the client, it would keep the connection alive.
     pub fn on_capacity<F>(&self, f: F)

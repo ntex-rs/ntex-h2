@@ -107,17 +107,24 @@ impl Client {
     /// capacity notification to another waiter. An in-progress connection
     /// attempt continues independently.
     pub async fn client(&self) -> Result<SimpleClient, Error<ClientError>> {
+        let mut woken = false;
         loop {
             let (client, num) = self.get_client();
 
             if let Some(client) = client {
+                // one notification can free capacity for several waiters, pass
+                // it on while capacity is left after this caller's stream
+                if woken && self.has_capacity(Some(&client)) {
+                    notify(&mut self.waiters.borrow_mut());
+                }
                 return Ok(client);
             }
-            self.connect(num).await?;
+            woken |= self.connect(num).await?;
         }
     }
 
-    async fn connect(&self, num: usize) -> Result<(), Error<ClientError>> {
+    /// Opens a connection or waits for capacity, returns `true` if it waited.
+    async fn connect(&self, num: usize) -> Result<bool, Error<ClientError>> {
         let cfg = &self.inner.config;
 
         // can create new connection
@@ -126,6 +133,7 @@ impl Client {
             cfg.connecting.set(true);
 
             self.create_connection().await?;
+            Ok(false)
         } else {
             #[cfg(feature = "trace")]
             log::debug!(
@@ -137,8 +145,8 @@ impl Client {
             self.wait_for_capacity()
                 .await
                 .map_err(|e| Error::new(e, self.inner.cfg.service()))?;
+            Ok(true)
         }
-        Ok(())
     }
 
     async fn wait_for_capacity(&self) -> Result<(), Canceled> {
@@ -265,6 +273,11 @@ impl Client {
     /// Closed, disconnecting and expired connections do not count toward the
     /// limit, [`client`](Self::client) replaces them.
     pub fn is_ready(&self) -> bool {
+        self.has_capacity(None)
+    }
+
+    /// Returns whether a request can be started, counting one more stream on `taken`.
+    fn has_capacity(&self, taken: Option<&SimpleClient>) -> bool {
         let cfg = &self.inner.config;
         let now = system_time();
         let connections = cfg.connections.borrow();
@@ -273,7 +286,12 @@ impl Client {
             .iter()
             .filter(|c| !c.is_closed() && !c.is_disconnecting() && !cfg.is_expired(c, now))
         {
-            if client.is_ready() {
+            let ready = client.is_ready()
+                && (taken.is_none_or(|t| t.id() != client.id())
+                    || client
+                        .max_streams()
+                        .is_none_or(|max| client.active_streams() + 1 < max));
+            if ready {
                 return true;
             }
             num += 1;
