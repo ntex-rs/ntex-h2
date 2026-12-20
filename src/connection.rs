@@ -68,6 +68,8 @@ pub(crate) struct ConnectionState {
 
     rst_count: Cell<u32>,
     streams_count: Cell<u32>,
+    // consecutive empty DATA frames that do not end the stream
+    empty_data: Cell<u8>,
     pings_count: Cell<u16>,
     // payload of the last keep-alive ping
     ping_payload: Cell<[u8; 8]>,
@@ -169,6 +171,7 @@ impl Connection {
             reserved_streams: Cell::new(0),
             rst_count: Cell::new(0),
             streams_count: Cell::new(0),
+            empty_data: Cell::new(0),
             pings_count: Cell::new(0),
             ping_payload: Cell::new([0; 8]),
             timer_id: Cell::new(0),
@@ -1163,6 +1166,22 @@ impl RecvHalfConnection {
                 ConnectionError::RecvWindowExceeded,
                 self.service(),
             )));
+        }
+
+        // empty frames carry nothing, a flood of them only costs processing.
+        // counted before the stream lookup, frames for closed streams count too
+        if !frm.payload().is_empty() {
+            self.0.empty_data.set(0);
+        } else if !frm.is_end_stream() {
+            let count = self.0.empty_data.get() + 1;
+            if count >= consts::MAX_EMPTY_DATA_FRAMES {
+                log::debug!("{}: Too many consecutive empty DATA frames", self.tag());
+                return Err(Either::Left(Error::new(
+                    ConnectionError::GoAway(frame::Reason::ENHANCE_YOUR_CALM),
+                    self.service(),
+                )));
+            }
+            self.0.empty_data.set(count);
         }
 
         if let Some(stream) = self.query(frm.stream_id()) {
@@ -2455,6 +2474,79 @@ mod tests {
                 go_away.into(),
             ]
         );
+    }
+
+    /// STATEMENT: Ten consecutive empty `DATA` frames that do not end their stream fail the
+    /// connection with `Reason::ENHANCE_YOUR_CALM`, a frame with data resets the count.
+    ///
+    /// HOW:
+    /// - On a server connection, open stream 1, and open and complete stream 3.
+    /// - Send 9 empty frames and one frame with data on stream 1, then 8 empty frames and an
+    ///   empty `END_STREAM` frame, and verify none fails the connection.
+    /// - Send an empty frame for the closed stream 3 and verify it is accepted, then a second
+    ///   one and verify it fails with `ConnectionError::GoAway(Reason::ENHANCE_YOUR_CALM)`.
+    #[ntex::test]
+    async fn test_empty_data_frames_limit() {
+        let (wire, _peer) = ntex::io::testing::IoTest::create();
+        let cfg = SharedCfg::new("SRV")
+            .add(
+                ServiceConfig::new()
+                    .set_ping_timeout(Seconds::ZERO)
+                    .set_settings_timeout(Seconds::ZERO),
+            )
+            .build();
+        let io = Io::new(wire, cfg.clone());
+        let con = super::Connection::new(
+            true,
+            io.get_ref(),
+            Codec::default(),
+            cfg.get(),
+            false,
+            false,
+            ntex::channel::pool::new(),
+        );
+        let recv = con.recv_half();
+        let headers = |id, eof| {
+            frame::Headers::new(
+                id,
+                frame::PseudoHeaders {
+                    method: Some(Method::GET),
+                    scheme: Some("http".into()),
+                    path: Some("/".into()),
+                    ..Default::default()
+                },
+                HeaderMap::new(),
+                eof,
+            )
+        };
+        let data = |id: u32, payload: &'static [u8], eof| {
+            let mut frm = frame::Data::new(id.into(), Bytes::from_static(payload));
+            if eof {
+                frm.set_end_stream();
+            }
+            frm
+        };
+
+        let _open = recv.recv_headers(headers(1.into(), false)).unwrap().unwrap();
+        let (closed, _msg) = recv.recv_headers(headers(3.into(), true)).unwrap().unwrap();
+        closed
+            .send_response(ntex::http::StatusCode::OK, HeaderMap::new(), true)
+            .unwrap();
+
+        for _ in 0..9 {
+            assert!(recv.recv_data(data(1, b"", false)).unwrap().is_none());
+        }
+        assert!(recv.recv_data(data(1, b"a", false)).unwrap().is_some());
+        for _ in 0..8 {
+            assert!(recv.recv_data(data(1, b"", false)).unwrap().is_none());
+        }
+        assert!(recv.recv_data(data(1, b"", true)).unwrap().is_some());
+        assert!(recv.recv_data(data(3, b"", false)).unwrap().is_none());
+        assert!(matches!(
+            recv.recv_data(data(3, b"", false)),
+            Err(super::Either::Left(ref err))
+                if *err == super::ConnectionError::GoAway(Reason::ENHANCE_YOUR_CALM)
+        ));
     }
 
     /// STATEMENT: A remotely refused stream delivers EOF, rejects further payload, and leaves

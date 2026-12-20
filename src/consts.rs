@@ -14,6 +14,9 @@ pub(crate) const DEFAULT_RESET_STREAM_MAX: usize = 32;
 // number of recent peer streams the rapid-reset ratio is measured over
 pub(crate) const RESET_RATIO_WINDOW: u32 = 1024;
 pub(crate) const DEFAULT_RESET_STREAM_SECS: Seconds = Seconds(30);
+// consecutive empty DATA frames that do not end the stream, the peer can
+// send them without using receive window
+pub(crate) const MAX_EMPTY_DATA_FRAMES: u8 = 10;
 pub(crate) const DEFAULT_CONNECTION_WINDOW_SIZE: i32 = 4_194_304;
 pub(crate) const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: u32 = 48 * 1024;
 pub(crate) const DEFAULT_MAX_COUNTINUATIONS: usize = 5;

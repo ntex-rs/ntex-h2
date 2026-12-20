@@ -43,6 +43,10 @@
   `GOAWAY`. Before, streams the peer opened during shutdown were counted, which
   violates RFC 9113 and makes strict clients fail with a protocol error
 
+* Close the connection with `GOAWAY` `ENHANCE_YOUR_CALM` after 10 consecutive
+  empty `DATA` frames that do not end their stream. Such frames are no longer
+  passed to the service, so its own limit could not see them
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and
