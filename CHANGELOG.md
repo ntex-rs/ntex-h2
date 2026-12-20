@@ -55,6 +55,9 @@
   `content-length` ended by an empty `DATA` frame failed, a `204` with
   `content-length` was rejected, and a body was passed to the caller
 
+* Release the task waker of an abandoned `send_capacity()` wait. Before, the
+  stream kept it until its send side closed
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and

@@ -4751,6 +4751,39 @@ mod tests {
         assert!(!s.stream(0).is_reset());
     }
 
+    /// STATEMENT: An abandoned capacity wait releases the task waker.
+    ///
+    /// HOW:
+    /// - Block a sender on an exhausted connection window with a counting waker, and verify
+    ///   the stream holds a clone of it.
+    /// - Call `cancel_send_capacity()` and verify the clone is released.
+    /// - Poll a `send_capacity()` future with the same waker, drop it, and verify the clone is
+    ///   released again.
+    /// - Close the send side with trailers and verify the waker is never woken.
+    #[ntex::test]
+    async fn test_cancel_send_capacity_releases_waker() {
+        use std::{future::Future, pin::pin, sync::Arc};
+
+        let s = BlockedSenders::new(1, 10, Seconds::ZERO).await;
+        let (count, waker) = &s.wakers[0];
+        // clones other than `count` and `waker`
+        let held = || Arc::strong_count(count) - 2;
+        assert_eq!(held(), 1);
+        s.streams[0].cancel_send_capacity();
+        assert_eq!(held(), 0);
+
+        {
+            let mut wait = pin!(s.stream(0).send_capacity());
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(held(), 1);
+        }
+        assert_eq!(held(), 0);
+
+        s.streams[0].send_trailers(HeaderMap::default()).unwrap();
+        assert_eq!(s.wakes(), [0]);
+    }
+
     /// STATEMENT: A woken sender that closes its send side without sending data passes the
     /// connection capacity claimed for it to the next queued sender.
     ///

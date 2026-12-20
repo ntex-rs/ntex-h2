@@ -1269,6 +1269,8 @@ impl StreamRef {
     pub fn cancel_send_capacity(&self) {
         if self.0.flags.get().contains(StreamFlags::WAIT_FOR_CAPACITY) {
             self.cancel_capacity_wait();
+            // the abandoned wait needs no wake, do not keep its task alive
+            drop(self.0.send_cap.take_local());
             self.release_claim();
             self.0.con.wake_blocked();
         }
