@@ -937,6 +937,11 @@ impl StreamRef {
     ///
     /// The header map can be passed by value or by reference, it is encoded
     /// without being consumed, so a borrowed map keeps its allocation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `status` is informational, use
+    /// [`send_informational`](Self::send_informational) for an interim response.
     pub fn send_response<H>(
         &self,
         status: StatusCode,
@@ -956,6 +961,10 @@ impl StreamRef {
     /// `Rc` with the same status copies the block instead of encoding the
     /// fields again, until the HPACK table changes. Responses that repeat the
     /// same headers can keep the map in a thread local.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `status` is informational.
     pub fn send_response_shared(
         &self,
         status: StatusCode,
@@ -971,6 +980,11 @@ impl StreamRef {
         headers: Fields<'_>,
         eof: bool,
     ) -> Result<(), Error<OperationError>> {
+        // an interim response is not final (RFC 9113 §8.1)
+        assert!(
+            !status.is_informational(),
+            "Status {status} is not a final status"
+        );
         self.0.check_error()?;
 
         match self.0.send.get() {

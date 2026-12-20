@@ -67,6 +67,9 @@
 * Trim leading and trailing SP and HTAB from sent header values, a peer must
   reject them (RFC 9113 §8.2.1)
 
+* `send_response` and `send_response_shared` panic on an informational status,
+  which cannot be a final response (RFC 9113 §8.1)
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and
