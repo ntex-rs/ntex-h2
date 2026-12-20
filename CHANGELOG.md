@@ -58,6 +58,9 @@
 * Release the task waker of an abandoned `send_capacity()` wait. Before, the
   stream kept it until its send side closed
 
+* Keep encoded frames within the peer's maximum frame size: count the pad
+  length octet of a padded `DATA` frame, and truncate `GOAWAY` debug data
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and
