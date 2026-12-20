@@ -436,17 +436,31 @@ impl Connection {
         }
     }
 
+    /// Waits until a local stream can be opened, without opening it.
     pub(crate) async fn ready(&self) -> Result<(), Error<OperationError>> {
+        // a wake is meant for a waiter that takes the free slot, pass it on
+        if self.wait_ready().await? && self.can_create_new_stream() {
+            self.0.wake_waiters(1);
+        }
+        Ok(())
+    }
+
+    /// Waits until a local stream can be opened.
+    ///
+    /// Returns `true` if a released stream slot woke the waiter.
+    async fn wait_ready(&self) -> Result<bool, Error<OperationError>> {
+        let mut woken = false;
         loop {
             self.check_error_with_disconnect()?;
             return if let Some(max) = self.0.local_max_concurrent_streams.get() {
                 if self.0.active_local_streams.get() < max {
-                    Ok(())
+                    Ok(woken)
                 } else {
                     let (tx, rx) = self.0.pool.channel();
                     self.0.readiness.borrow_mut().push_back(tx);
                     let waiter = ReadyWaiter { rx, state: &self.0 };
                     if poll_fn(|cx| waiter.rx.poll_recv(cx)).await.is_ok() {
+                        woken = true;
                         continue;
                     }
                     // waiters are dropped on connection failure or disconnect
@@ -454,7 +468,7 @@ impl Connection {
                     Err(Error::new(OperationError::Disconnected, self.service()))
                 }
             } else {
-                Ok(())
+                Ok(woken)
             };
         }
     }
@@ -506,7 +520,7 @@ impl Connection {
                     "{}: Cannot create new stream, waiting for available streams",
                     self.tag()
                 );
-                self.ready().await?;
+                self.wait_ready().await?;
             }
 
             self.0
@@ -5204,6 +5218,43 @@ mod tests {
             "{msg:?}"
         );
         assert!(!client.is_closed());
+    }
+
+    /// STATEMENT: A `ready()` waiter woken for a released stream slot passes the wake on to a
+    /// queued request, as it does not open a stream.
+    ///
+    /// HOW:
+    /// - Limit the client to one concurrent stream with peer `Settings` and open stream 1.
+    /// - Poll `ready()` and then `send()` once, so both wait for a slot in that order.
+    /// - Close stream 1 with an `END_STREAM` response, drive both futures, and verify `ready()`
+    ///   completes and the queued `send()` opens stream 3 instead of stalling.
+    #[ntex::test]
+    async fn test_ready_passes_slot_wake_to_request() {
+        use std::{future::Future, future::poll_fn, pin::pin, task::Poll};
+
+        let (client, srv) = window_client(1024).await;
+        let enc = Codec::default();
+        let mut settings = frame::Settings::default();
+        settings.set_max_concurrent_streams(Some(1));
+        srv.write(peer_frame(&enc, settings));
+        sleep(Millis(50)).await;
+
+        let (_s1, r1) = client
+            .send(Method::GET, "/".into(), HeaderMap::default(), true)
+            .await
+            .unwrap();
+        assert!(!client.is_ready());
+
+        let mut ready = pin!(client.ready());
+        let mut send = pin!(client.send(Method::GET, "/".into(), HeaderMap::default(), true));
+        assert!(poll_fn(|cx| Poll::Ready(ready.as_mut().poll(cx).is_pending())).await);
+        assert!(poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx).is_pending())).await);
+
+        srv.write(peer_frame(&enc, response(r1.id(), 200, None, true)));
+        let (ready, sent) = ntex::util::join(ready, ntex::time::timeout(Millis(1_000), send)).await;
+        ready.unwrap();
+        let (_s3, r3) = sent.expect("queued request stalled").unwrap();
+        assert_eq!(r3.id(), frame::StreamId::from(3));
     }
 
     /// STATEMENT: Old streams cannot justify an unbounded burst of resets after the reset-ratio

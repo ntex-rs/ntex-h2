@@ -6,6 +6,10 @@
   before a graceful disconnect closes the connection. Before, the frame was
   dropped and the peer never saw the end of the response
 
+* Pass the wake of a released stream slot on to the next waiter when
+  `SimpleClient::ready()` does not use it. Before, a request queued behind a
+  `ready()` call could wait forever
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and
