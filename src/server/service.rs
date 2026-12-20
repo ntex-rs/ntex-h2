@@ -153,13 +153,11 @@ where
         let _guard = DisconnectGuard(&con2);
 
         // start protocol dispatcher
-        let max_inflight = u32::from(con.config().max_inflight);
         let mut fut = IoDispatcher::new(
             io,
             codec,
             Pipeline::new((), Dispatcher::new(con, pub_svc, ctl_svc)),
-        )
-        .max_inflight(max_inflight);
+        );
 
         poll_fn(|cx| {
             if con2.config().is_shutdown() {
@@ -260,13 +258,11 @@ pub async fn handle_one2<Err: 'static, PErr: 'static>(
     let _guard = DisconnectGuard(&con2);
 
     // start protocol dispatcher
-    let max_inflight = u32::from(con.config().max_inflight);
     let mut fut = IoDispatcher::new(
         io,
         codec,
         Pipeline::new((), Dispatcher::new(con, pub_svc, ctl_svc)),
-    )
-    .max_inflight(max_inflight);
+    );
 
     poll_fn(|cx| {
         if con2.config().is_shutdown() {

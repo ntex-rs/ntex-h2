@@ -725,6 +725,10 @@ impl StreamRef {
 
                 if eof {
                     Ok(Some(Message::eof_data(data.into_payload(), cap, self)))
+                } else if len == 0 {
+                    // the frame carries nothing, publishing it would let the peer
+                    // create service calls without using receive window
+                    Ok(None)
                 } else {
                     Ok(Some(Message::data(data.into_payload(), cap, self)))
                 }

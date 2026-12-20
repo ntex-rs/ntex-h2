@@ -27,7 +27,7 @@ pub enum MessageKind {
         /// Whether the peer closed its send side with these headers.
         eof: bool,
     },
-    /// Payload bytes and their receive-window capacity.
+    /// Payload bytes and their receive-window capacity, never empty.
     Data(Bytes, Capacity),
     /// End-of-stream data, trailers, or error.
     Eof(StreamEof),
