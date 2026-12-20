@@ -8,7 +8,7 @@ use ntex::util::{Bytes, BytesMut};
 use ntex_codec::Decoder;
 use ntex_h2::control::Reason as CtlReason;
 use ntex_h2::frame::{self, Frame, Reason, StreamId};
-use ntex_h2::{Codec, Control, ControlAck, Message, MessageKind, server};
+use ntex_h2::{Codec, Control, ControlAck, Message, MessageKind, StreamRef, server};
 
 const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const END_STREAM: u8 = 0x1;
@@ -51,6 +51,7 @@ struct Peer {
     peer: IoTest,
     events: mpsc::Receiver<String>,
     disconnects: mpsc::Receiver<String>,
+    held: mpsc::Receiver<StreamRef>,
     done: oneshot::Receiver<()>,
 }
 
@@ -110,6 +111,13 @@ impl Peer {
             .unwrap()
     }
 
+    async fn held(&self) -> StreamRef {
+        timeout(Millis(3_000), self.held.recv())
+            .await
+            .expect("no held stream")
+            .unwrap()
+    }
+
     async fn stopped(self) {
         timeout(Millis(3_000), self.done)
             .await
@@ -121,7 +129,7 @@ impl Peer {
 /// Starts a server, the peer is handshaken already.
 ///
 /// The control service reports events, `over` replaces the GOAWAY reason
-/// for errors.
+/// for errors. Requests for `/hold` are passed to the peer unanswered.
 async fn start(cfg: SharedCfg, over: Option<Reason>) -> Peer {
     let (cli, srv) = IoTest::create();
     cli.remote_buffer_cap(1024 * 1024);
@@ -129,6 +137,7 @@ async fn start(cfg: SharedCfg, over: Option<Reason>) -> Peer {
 
     let (tx, events) = mpsc::channel();
     let (dis_tx, disconnects) = mpsc::channel();
+    let (held_tx, held) = mpsc::channel();
     let (done_tx, done) = oneshot::channel();
     ntex::rt::spawn(async move {
         let _ = server::Server::new(async move |msg: Message| {
@@ -155,6 +164,10 @@ async fn start(cfg: SharedCfg, over: Option<Reason>) -> Peer {
                     Ok(())
                 }
                 Some("/open") => Ok(()),
+                Some("/hold") => {
+                    let _ = held_tx.send(msg.stream().clone());
+                    Ok(())
+                }
                 _ => {
                     msg.stream()
                         .send_response(StatusCode::OK, HeaderMap::new(), true)
@@ -196,6 +209,7 @@ async fn start(cfg: SharedCfg, over: Option<Reason>) -> Peer {
         peer: cli,
         events,
         disconnects,
+        held,
         done,
     };
     peer.write(PREFACE);
@@ -955,6 +969,82 @@ async fn error_after_goaway() {
     assert_eq!(peer.goaway().await.reason(), Reason::PROTOCOL_ERROR);
     let ev = timeout(Millis(3_000), peer.events.recv()).await;
     assert!(matches!(ev, Ok(None)), "{ev:?}");
+    peer.stopped().await;
+}
+
+/// Opens a request stream with `END_STREAM`, starts a graceful disconnect, and returns the
+/// stream, the last one keeping the connection open.
+async fn disconnecting_with_last_stream() -> (Peer, StreamRef) {
+    let peer = start_default().await;
+    peer.send(request(1, "/hold", true)).await;
+    let stream = peer.held().await;
+
+    peer.send(frame::GoAway::new(Reason::NO_ERROR).set_last_stream_id(0.into()))
+        .await;
+    assert!(peer.event().await.starts_with("goaway: "));
+    let frm = peer.goaway().await;
+    assert_eq!(frm.reason(), Reason::NO_ERROR);
+    assert_eq!(frm.last_stream_id(), StreamId::from(1));
+    (peer, stream)
+}
+
+/// Stream 1 frames sent until the connection is closed, as `(kind, end_stream)`.
+async fn stream_frames_until_close(peer: &Peer) -> Vec<(&'static str, bool)> {
+    frames_until_close(&peer.io, &peer.codec)
+        .await
+        .into_iter()
+        .filter_map(|frm| match frm {
+            Frame::Headers(h) if h.stream_id() == StreamId::from(1) => {
+                Some(("headers", h.is_end_stream()))
+            }
+            Frame::Data(d) if d.stream_id() == StreamId::from(1) => Some(("data", d.is_end_stream())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// STATEMENT: Final response `Headers` of the last stream reach the peer before a graceful
+/// disconnect closes the connection.
+///
+/// HOW:
+/// - Open stream 1 with `END_STREAM` and hold it, send graceful `GoAway`, and assert the
+///   server's `Reason::NO_ERROR` reply keeps stream 1.
+/// - Send the response with `send_response(.., true)`, which closes the last stream.
+/// - Read frames until the connection closes and assert stream 1 got `Headers` with
+///   `END_STREAM`, then confirm the server stops.
+#[ntex::test]
+async fn final_headers_before_graceful_close() {
+    let (peer, stream) = disconnecting_with_last_stream().await;
+
+    stream
+        .send_response(StatusCode::OK, HeaderMap::new(), true)
+        .unwrap();
+    assert_eq!(stream_frames_until_close(&peer).await, [("headers", true)]);
+    peer.stopped().await;
+}
+
+/// STATEMENT: A final empty `Data` frame of the last stream reaches the peer before a graceful
+/// disconnect closes the connection.
+///
+/// HOW:
+/// - Open stream 1 with `END_STREAM` and hold it, send graceful `GoAway`, and assert the
+///   server's `Reason::NO_ERROR` reply keeps stream 1.
+/// - Send response `Headers` without `END_STREAM`, then end the stream with an empty
+///   `send_payload(.., true)`.
+/// - Read frames until the connection closes and assert stream 1 got `Headers` without
+///   `END_STREAM` followed by `Data` with `END_STREAM`, then confirm the server stops.
+#[ntex::test]
+async fn final_empty_data_before_graceful_close() {
+    let (peer, stream) = disconnecting_with_last_stream().await;
+
+    stream
+        .send_response(StatusCode::OK, HeaderMap::new(), false)
+        .unwrap();
+    stream.send_payload(Bytes::new(), true).await.unwrap();
+    assert_eq!(
+        stream_frames_until_close(&peer).await,
+        [("headers", false), ("data", true)]
+    );
     peer.stopped().await;
 }
 
