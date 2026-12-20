@@ -1559,13 +1559,16 @@ impl StreamData {
                 }
                 Either::Right(pages) => {
                     dst.extend_from_slice(&head);
-                    while let Some(mut page) = pages.take() {
-                        let len = cmp::min(size, page.len());
-                        size -= len;
-                        if page.len() == len {
+                    // a frame that ends at a page boundary must not touch the
+                    // next page, splitting a page may copy it
+                    while size > 0
+                        && let Some(mut page) = pages.take()
+                    {
+                        if page.len() <= size {
+                            size -= page.len();
                             dst.append(page);
                         } else {
-                            dst.append(page.split_to(len));
+                            dst.append(page.split_to(size));
                             pages.prepend(page);
                             break;
                         }
@@ -1664,5 +1667,39 @@ mod tests {
             assert!(wire.is_empty());
             assert_eq!(reassembled, expected);
         }
+    }
+
+    /// STATEMENT: A paged `DATA` frame that ends exactly at a page boundary leaves the next
+    /// page untouched.
+    ///
+    /// HOW:
+    /// - Encode the first 16 KiB of two `Vec`-backed 16 KiB pages as a non-final frame.
+    /// - Verify the frame carries the first page, and the remaining page keeps its
+    ///   allocation, which splitting it would replace with a copy.
+    #[test]
+    fn stream_data_encode_page_boundary_keeps_next_page() {
+        let (first, second) = (vec![1u8; 16_384], vec![2u8; 16_384]);
+        let second_ptr = second.as_ptr();
+        let mut pages = BytePages::default();
+        pages.append(first.clone());
+        pages.append(second);
+        let mut data = StreamData::from(pages);
+        let mut dst = BytePages::default();
+        assert!(!data.encode("test", StreamId::from(1), 16_384, false, &mut dst));
+
+        let mut wire = BytesMut::copy_from_slice(dst.freeze());
+        let Some(Frame::Data(frm)) = Codec::default().decode(&mut wire).unwrap() else {
+            panic!("expected DATA frame")
+        };
+        assert!(!frm.is_end_stream());
+        assert_eq!(frm.payload(), &first[..]);
+
+        let Either::Right(rest) = &data.0 else {
+            panic!("expected pages")
+        };
+        let rest: Vec<_> = rest.iter().collect();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].len(), 16_384);
+        assert_eq!(rest[0].as_ptr(), second_ptr);
     }
 }
