@@ -23,7 +23,7 @@ type Connector = Box<dyn Fn() -> Fut>;
 /// Connections pool for HTTP/2 clients.
 pub struct Client {
     inner: Rc<Inner>,
-    waiters: Rc<RefCell<VecDeque<pool::Sender<()>>>>,
+    waiters: Rc<RefCell<Waiters>>,
 }
 
 struct Inner {
@@ -32,9 +32,16 @@ struct Inner {
     connector: Connector,
 }
 
+#[derive(Default)]
+struct Waiters {
+    queue: VecDeque<pool::Sender<()>>,
+    /// Waiters cancelled since the queue was last pruned.
+    cancelled: usize,
+}
+
 struct Waiter<'a> {
     rx: Option<pool::Receiver<()>>,
-    waiters: &'a RefCell<VecDeque<pool::Sender<()>>>,
+    waiters: &'a RefCell<Waiters>,
 }
 
 impl Drop for Waiter<'_> {
@@ -42,9 +49,16 @@ impl Drop for Waiter<'_> {
         let rx = self.rx.take().unwrap();
         match rx.poll_recv(&mut Context::from_waker(Waker::noop())) {
             Poll::Pending => {
-                // Mark the queued sender cancelled before pruning it.
+                // Mark the queued sender cancelled, notify skips it. Prune once
+                // cancelled waiters are as many as live ones, so a cancellation
+                // does not scan the queue each time.
                 drop(rx);
-                self.waiters.borrow_mut().retain(|tx| !tx.is_canceled());
+                let mut waiters = self.waiters.borrow_mut();
+                waiters.cancelled += 1;
+                if waiters.cancelled * 2 >= waiters.queue.len() {
+                    waiters.queue.retain(|tx| !tx.is_canceled());
+                    waiters.cancelled = 0;
+                }
             }
             Poll::Ready(Ok(())) => notify(&mut self.waiters.borrow_mut()),
             Poll::Ready(Err(_)) => (),
@@ -53,10 +67,10 @@ impl Drop for Waiter<'_> {
 }
 
 /// Notify one active waiter
-fn notify(waiters: &mut VecDeque<pool::Sender<()>>) {
+fn notify(waiters: &mut Waiters) {
     #[cfg(feature = "trace")]
-    log::debug!("Notify waiter, total {:?}", waiters.len());
-    while let Some(waiter) = waiters.pop_front() {
+    log::debug!("Notify waiter, total {:?}", waiters.queue.len());
+    while let Some(waiter) = waiters.queue.pop_front() {
         if waiter.send(()).is_ok() {
             break;
         }
@@ -151,7 +165,7 @@ impl Client {
 
     async fn wait_for_capacity(&self) -> Result<(), Canceled> {
         let (tx, rx) = self.inner.config.pool.channel();
-        self.waiters.borrow_mut().push_back(tx);
+        self.waiters.borrow_mut().queue.push_back(tx);
         let waiter = Waiter {
             rx: Some(rx),
             waiters: &self.waiters,
@@ -164,54 +178,53 @@ impl Client {
         let now = system_time();
         let mut connections = cfg.connections.borrow_mut();
 
-        // cleanup connections
-        let mut idx = 0;
-        while idx < connections.len() {
-            if connections[idx].is_closed() {
-                connections.remove(idx);
-            } else if connections[idx].is_disconnecting() {
-                let con = connections.remove(idx);
+        // cleanup connections, keeping the order of the rest
+        connections.retain(|con| {
+            if con.is_closed() {
+                false
+            } else if con.is_disconnecting() {
+                let con = con.clone();
                 let timeout = cfg.disconnect_timeout;
                 ntex_util::spawn(async move {
                     let _ = con.disconnect().disconnect_timeout(timeout).await;
                 });
-            } else if cfg.is_expired(&connections[idx], now) {
-                let con = connections.remove(idx);
+                false
+            } else if cfg.is_expired(con, now) {
                 con.close();
+                false
             } else {
-                idx += 1;
+                true
             }
-        }
+        });
 
         let num = connections.len();
         if cfg.minconn > 0 && num < cfg.minconn {
             // create new connection
-            (None, num)
-        } else {
-            // first search for connections with less than 50% capacity usage
-            let client = connections.iter().find(|item| {
-                let cap = item.max_streams().unwrap_or(cfg.max_streams) >> 1;
-                item.is_ready() && item.active_streams() <= cap
-            });
-            if let Some(client) = client {
-                (Some(client.clone()), num)
-            } else {
-                // check existing connections
-                let available = connections.iter().filter(|item| item.is_ready()).count();
-                let client = if available > 0 {
-                    let idx = fastrand::usize(..available);
-                    connections
-                        .iter()
-                        .filter(|item| item.is_ready())
-                        .nth(idx)
-                        .cloned()
-                } else {
-                    None
-                };
-
-                (client, num)
-            }
+            return (None, num);
         }
+
+        // first search for connections with less than 50% capacity usage,
+        // counting the ready ones for a random pick otherwise
+        let mut available = 0;
+        for item in connections.iter().filter(|item| item.is_ready()) {
+            let cap = item.max_streams().unwrap_or(cfg.max_streams) >> 1;
+            if item.active_streams() <= cap {
+                return (Some(item.clone()), num);
+            }
+            available += 1;
+        }
+
+        let client = if available > 0 {
+            let idx = fastrand::usize(..available);
+            connections
+                .iter()
+                .filter(|item| item.is_ready())
+                .nth(idx)
+                .cloned()
+        } else {
+            None
+        };
+        (client, num)
     }
 
     async fn create_connection(&self) -> Result<(), Error<ClientError>> {
@@ -250,7 +263,7 @@ impl Client {
                 Err(()) => Err(Error::from(ClientError::HandshakeTimeout)),
             };
             inner.config.connecting.set(false);
-            for waiter in waiters.borrow_mut().drain(..) {
+            for waiter in waiters.borrow_mut().queue.drain(..) {
                 let _ = waiter.send(());
             }
 
@@ -638,29 +651,32 @@ mod tests {
         }
         assert_eq!(counts[0].0.load(Ordering::Relaxed), 1);
         assert_eq!(counts[1].0.load(Ordering::Relaxed), 0);
-        assert_eq!(pool.waiters.borrow().len(), 2);
+        assert_eq!(pool.waiters.borrow().queue.len(), 2);
     }
 
-    /// STATEMENT: Canceled readiness and acquisition waiters are removed from the pool queue
-    /// without accumulating.
+    /// STATEMENT: Canceled readiness and acquisition waiters are pruned from the pool queue once
+    /// they are as many as the live waiters, so the queue stays below twice the live waiters
+    /// without scanning it on each cancellation.
     ///
     /// HOW:
-    /// - Disable connections and retain one pending readiness waiter.
-    /// - Repeatedly enqueue and cancel 2,048 `ready` or `client` waiters, checking the queue
-    ///   grows to two and shrinks to one each time.
-    /// - Drop the retained waiter and assert the queue is empty.
+    /// - Disable connections and keep one or four pending readiness waiters.
+    /// - Repeatedly enqueue and cancel 2,048 `ready` or `client` waiters, checking after the
+    ///   `n`-th cancellation that the queue holds the live waiters plus `n % live` cancelled ones.
+    /// - Drop the live waiters and assert the queue is empty.
     #[test]
     fn cancelled_waiters_are_removed() {
-        for ready in [false, true] {
+        for (ready, live) in [(false, 1), (true, 1), (false, 4), (true, 4)] {
             let pool = Client::builder("localhost")
                 .minconn(0)
                 .connection_limit(0)
                 .build(SharedCfg::default());
             let mut cx = Context::from_waker(Waker::noop());
-            let mut live = Box::pin(pool.ready());
-            assert!(live.as_mut().poll(&mut cx).is_pending());
+            let mut waiters: Vec<_> = (0..live).map(|_| Box::pin(pool.ready())).collect();
+            for waiter in &mut waiters {
+                assert!(waiter.as_mut().poll(&mut cx).is_pending());
+            }
 
-            for _ in 0..2048 {
+            for n in 1..=2048 {
                 let mut cancelled = Box::pin(async {
                     if ready {
                         pool.ready().await;
@@ -669,12 +685,11 @@ mod tests {
                     }
                 });
                 assert!(cancelled.as_mut().poll(&mut cx).is_pending());
-                assert_eq!(pool.waiters.borrow().len(), 2);
                 drop(cancelled);
-                assert_eq!(pool.waiters.borrow().len(), 1);
+                assert_eq!(pool.waiters.borrow().queue.len(), live + n % live, "{n}");
             }
-            drop(live);
-            assert_eq!(pool.waiters.borrow().len(), 0);
+            drop(waiters);
+            assert_eq!(pool.waiters.borrow().queue.len(), 0);
         }
     }
 
@@ -694,11 +709,11 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let mut waiting = Box::pin(pool.client());
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
-        pool.waiters.borrow_mut().clear();
+        pool.waiters.borrow_mut().queue.clear();
         let Poll::Ready(Err(err)) = waiting.as_mut().poll(&mut cx) else {
             panic!("cancelled waiter channel did not fail");
         };
         assert!(matches!(*err, ClientError::Disconnected(_)));
-        assert_eq!(pool.waiters.borrow().len(), 0);
+        assert_eq!(pool.waiters.borrow().queue.len(), 0);
     }
 }
