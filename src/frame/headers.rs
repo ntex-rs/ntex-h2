@@ -497,6 +497,10 @@ impl HeaderBlock {
                     } else if name == header::TE && !value.as_bytes().eq_ignore_ascii_case(b"trailers") {
                         log::trace!("load_hpack; TE header not set to trailers; val={value:?}");
                         malformed = true;
+                    } else if matches!(value.as_bytes(), [b' ' | b'\t', ..] | [.., b' ' | b'\t']) {
+                        // RFC 9113 §8.2.1
+                        log::trace!("load_hpack; header value with leading or trailing whitespace");
+                        malformed = true;
                     } else {
                         reg = true;
                         num_fields += 1;

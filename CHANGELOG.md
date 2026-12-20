@@ -61,6 +61,9 @@
 * Keep encoded frames within the peer's maximum frame size: count the pad
   length octet of a padded `DATA` frame, and truncate `GOAWAY` debug data
 
+* Reject a header value that starts or ends with SP or HTAB as malformed, with
+  a `PROTOCOL_ERROR` reset of the stream (RFC 9113 §8.2.1)
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and
