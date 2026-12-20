@@ -172,7 +172,9 @@ impl SimpleClient {
     #[inline]
     /// Waits until the connection can open another stream.
     ///
-    /// Fails if the connection is failed or disconnecting.
+    /// The stream is not reserved, another request can take it first, use
+    /// [`reserve`](Self::reserve) to keep it. Fails if the connection is
+    /// failed or disconnecting.
     pub async fn ready(&self) -> Result<(), Error<OperationError>> {
         self.0.con.ready().await
     }
