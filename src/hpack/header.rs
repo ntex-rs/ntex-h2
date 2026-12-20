@@ -393,6 +393,13 @@ impl Name<'_> {
     }
 }
 
+/// Returns whether a field value starts or ends with SP or HTAB, RFC 9113 §8.2.1
+/// forbids it.
+#[inline]
+pub(crate) fn has_edge_whitespace(value: &[u8]) -> bool {
+    matches!(value, [b' ' | b'\t', ..] | [.., b' ' | b'\t'])
+}
+
 /// Converts a decoded `:authority`, `:scheme`, `:path` or `:protocol` value,
 /// `invalid` is set if it has a control character, space or DEL.
 ///

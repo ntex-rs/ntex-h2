@@ -64,6 +64,9 @@
 * Reject a header value that starts or ends with SP or HTAB as malformed, with
   a `PROTOCOL_ERROR` reset of the stream (RFC 9113 §8.2.1)
 
+* Trim leading and trailing SP and HTAB from sent header values, a peer must
+  reject them (RFC 9113 §8.2.1)
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and

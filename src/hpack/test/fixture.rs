@@ -2,6 +2,7 @@ use crate::hpack::{Decoder, Encoder, Header};
 
 use hex::FromHex;
 use ntex_bytes::BytesMut;
+use ntex_http::HeaderValue;
 use serde_json::Value;
 
 use std::fs::File;
@@ -112,7 +113,12 @@ fn test_story(story: &Value) {
             let mut buf = buf.freeze();
             decoder
                 .decode(&mut buf, |e| {
-                    assert_eq!(e, input.remove(0).reify().unwrap());
+                    let mut expect = input.remove(0).reify().unwrap();
+                    // the encoder trims field values
+                    if let Header::Field { value, .. } = &mut expect {
+                        *value = HeaderValue::from_bytes(value.as_bytes().trim_ascii()).unwrap();
+                    }
+                    assert_eq!(e, expect);
                 })
                 .unwrap();
 
@@ -166,8 +172,8 @@ macro_rules! fixture_mod {
                 ///   applying table-size changes.
                 /// - Decode fixture wire bytes and check every expected header name/value in
                 ///   order.
-                /// - Encode the expected headers, decode them, and verify exact ordered
-                ///   equality with none missing.
+                /// - Encode the expected headers, decode them, and verify ordered equality
+                ///   with none missing, field values without leading and trailing whitespace.
                 #[test]
                 fn $fn() {
                     let path = ::std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

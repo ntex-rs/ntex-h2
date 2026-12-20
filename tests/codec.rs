@@ -3,7 +3,7 @@ mod support;
 use ntex_bytes::BytesMut;
 use ntex_codec::{Decoder, Encoder};
 use ntex_h2::{Codec, frame, frame::FrameError};
-use ntex_http::{HeaderMap, HeaderName, Method, StatusCode};
+use ntex_http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use ntex_io::testing::IoTest;
 use ntex_util::future::join;
 use ntex_util::time::{Millis, sleep};
@@ -751,6 +751,33 @@ fn values_with_edge_whitespace_are_malformed() {
         match decode(block).0 {
             Ok(Some(frame::Frame::Headers(hdrs))) => {
                 assert_eq!(hdrs.fields().get("y").unwrap(), "c");
+            }
+            res => panic!("unexpected result: {res:?}"),
+        }
+    }
+}
+
+/// STATEMENT: Header values with leading or trailing SP or HTAB are sent trimmed, so a peer
+/// that rejects such values accepts them, also when they are sent again from the HPACK dynamic
+/// table.
+///
+/// HOW:
+/// - Encode two response `Headers` frames with `x-a: " b\t"` with one codec.
+/// - Decode both with another codec and assert each is accepted with `x-a: b`.
+#[test]
+fn sent_values_with_edge_whitespace_are_trimmed() {
+    let (sender, receiver) = (Codec::default(), Codec::default());
+    let mut fields = HeaderMap::new();
+    fields.insert(HeaderName::from_static("x-a"), HeaderValue::from_static(" b\t"));
+
+    for id in [1, 3] {
+        let pseudo = frame::PseudoHeaders::response(StatusCode::OK);
+        let hdrs = frame::Headers::new(id.into(), pseudo, fields.clone(), true);
+        let mut dst = ntex_bytes::BytePages::default();
+        sender.encode(hdrs.into(), &mut dst).unwrap();
+        match receiver.decode(&mut BytesMut::copy_from_slice(dst.freeze())) {
+            Ok(Some(frame::Frame::Headers(hdrs))) => {
+                assert_eq!(hdrs.fields().get("x-a").unwrap(), "b");
             }
             res => panic!("unexpected result: {res:?}"),
         }
