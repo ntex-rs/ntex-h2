@@ -39,6 +39,10 @@
   after the response completed, while the request body was still open, made a
   later `recv()` return `Disconnect`
 
+* Do not raise the last stream ID in a `GOAWAY` frame sent after a graceful
+  `GOAWAY`. Before, streams the peer opened during shutdown were counted, which
+  violates RFC 9113 and makes strict clients fail with a protocol error
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and

@@ -74,6 +74,9 @@ pub(crate) struct ConnectionState {
     // shared timer registration of settings and keep-alive deadlines
     timer_id: Cell<u64>,
     last_id: Cell<StreamId>,
+    // last stream id of the sent graceful GOAWAY, later GOAWAY frames
+    // must not increase it (RFC 9113 §6.8)
+    go_away_last_id: Cell<Option<StreamId>>,
 
     // Local config
     local_config: Cfg<ServiceConfig>,
@@ -170,6 +173,7 @@ impl Connection {
             ping_payload: Cell::new([0; 8]),
             timer_id: Cell::new(0),
             last_id: Cell::new(StreamId::CON),
+            go_away_last_id: Cell::new(None),
             readiness: RefCell::new(VecDeque::new()),
             on_capacity: Cell::new(None),
             next_stream_id: Cell::new(StreamId::CLIENT),
@@ -426,7 +430,7 @@ impl Connection {
 
     /// Returns the last stream initiated by the peer, for `GOAWAY` frames.
     pub(crate) fn last_stream_id(&self) -> StreamId {
-        self.0.last_id.get()
+        self.0.last_stream_id()
     }
 
     /// Sets a callback that is called when the connection's capacity for local streams changes.
@@ -498,9 +502,9 @@ impl Connection {
             && !self.0.io.is_closed()
             && self.check_error().is_ok()
         {
-            self.encode(
-                frame::GoAway::new(frame::Reason::NO_ERROR).set_last_stream_id(self.0.last_id.get()),
-            );
+            let last_id = self.0.last_id.get();
+            self.0.go_away_last_id.set(Some(last_id));
+            self.encode(frame::GoAway::new(frame::Reason::NO_ERROR).set_last_stream_id(last_id));
         }
         self.set_flags(ConnectionFlags::DISCONNECT_WHEN_READY);
 
@@ -702,6 +706,13 @@ impl Connection {
 }
 
 impl ConnectionState {
+    /// Returns the last stream initiated by the peer, for `GOAWAY` frames.
+    ///
+    /// Streams refused after a graceful `GOAWAY` are not included.
+    fn last_stream_id(&self) -> StreamId {
+        self.go_away_last_id.get().unwrap_or_else(|| self.last_id.get())
+    }
+
     /// data received, decrease receive window size
     fn data_received(&self, size: u32) {
         self.recv_window.set(self.recv_window.get().dec(size));
@@ -928,7 +939,7 @@ impl RecvHalfConnection {
 
     /// Returns the last stream initiated by the peer, for `GOAWAY` frames.
     pub(crate) fn last_stream_id(&self) -> StreamId {
-        self.0.last_id.get()
+        self.0.last_stream_id()
     }
 
     fn query(&self, id: StreamId) -> Option<StreamRef> {
@@ -1489,7 +1500,7 @@ impl RecvHalfConnection {
             stream.set_failed_stream(err.clone());
         }
 
-        self.encode(frame::GoAway::new(reason).set_last_stream_id(self.0.last_id.get()));
+        self.encode(frame::GoAway::new(reason).set_last_stream_id(self.0.last_stream_id()));
         self.0.io.close();
         self.0.notify_capacity();
         streams
@@ -2375,6 +2386,75 @@ mod tests {
                 if matches!(**err, super::ConnectionError::InvalidStreamId(_))
         ));
         recv.disconnect();
+    }
+
+    /// STATEMENT: `GoAway` frames sent after a graceful `GoAway` never raise its last stream
+    /// ID, even when the peer opens more streams (RFC 9113 §6.8).
+    ///
+    /// HOW:
+    /// - Open stream 1 on a server connection and start a graceful disconnect.
+    /// - Open stream 3 and verify it is refused.
+    /// - Verify `last_stream_id` of both connection halves, used by error `GoAway` frames,
+    ///   is still 1.
+    /// - Fire the read timeout and verify the graceful and the timeout `GoAway` frames both
+    ///   name stream 1.
+    #[ntex::test]
+    async fn test_go_away_last_stream_id_does_not_increase() {
+        let (wire, peer) = ntex::io::testing::IoTest::create();
+        peer.remote_buffer_cap(1024 * 1024);
+        let cfg = SharedCfg::new("SRV")
+            .add(
+                ServiceConfig::new()
+                    .set_ping_timeout(Seconds::ZERO)
+                    .set_settings_timeout(Seconds::ZERO),
+            )
+            .build();
+        let io = Io::new(wire, cfg.clone());
+        let con = super::Connection::new(
+            true,
+            io.get_ref(),
+            Codec::default(),
+            cfg.get(),
+            false,
+            false,
+            ntex::channel::pool::new(),
+        );
+        let recv = con.recv_half();
+        let codec = Codec::default();
+        let headers = |id| {
+            frame::Headers::new(
+                id,
+                frame::PseudoHeaders {
+                    method: Some(Method::GET),
+                    scheme: Some("http".into()),
+                    path: Some("/".into()),
+                    ..Default::default()
+                },
+                HeaderMap::new(),
+                true,
+            )
+        };
+        io.flush(true).await.unwrap();
+        let _ = client_frames(&peer, &codec);
+
+        let first = frame::StreamId::CLIENT;
+        let _stream = recv.recv_headers(headers(first)).unwrap().unwrap();
+        con.disconnect_when_ready();
+        assert!(recv.recv_headers(headers(3.into())).unwrap().is_none());
+        assert_eq!(con.last_stream_id(), first);
+        assert_eq!(recv.last_stream_id(), first);
+
+        let _ = recv.read_timeout();
+        io.flush(true).await.unwrap();
+        let go_away = frame::GoAway::new(Reason::NO_ERROR).set_last_stream_id(first);
+        assert_eq!(
+            client_frames(&peer, &codec),
+            [
+                go_away.clone().into(),
+                frame::Reset::new(3.into(), Reason::REFUSED_STREAM).into(),
+                go_away.into(),
+            ]
+        );
     }
 
     /// STATEMENT: A remotely refused stream delivers EOF, rejects further payload, and leaves
