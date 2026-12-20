@@ -123,6 +123,7 @@ impl Drop for Capacity {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(super) enum ContentLength {
     Omitted,
+    /// The message has no content: a response to `HEAD`, a `204` or a `304`
     Head,
     Remaining(u64),
 }
@@ -609,6 +610,15 @@ impl StreamRef {
                         let (pseudo, headers) = hdrs.into_parts();
                         return Ok(Some(Message::new(pseudo, headers, false, self)));
                     }
+
+                    // a `204` or `304` response has no content (RFC 9110 §6.4.1), its
+                    // `content-length` does not count DATA frames (RFC 9113 §8.1.1)
+                    if pseudo
+                        .status
+                        .is_some_and(|s| s == StatusCode::NO_CONTENT || s == StatusCode::NOT_MODIFIED)
+                    {
+                        self.0.content_length.set(ContentLength::Head);
+                    }
                 }
 
                 let eof = hdrs.is_end_stream();
@@ -625,10 +635,8 @@ impl StreamRef {
                         proto_err!(stream: "invalid content-length; stream={:?}", self.0.id);
                         return Err(Error::new(StreamError::InvalidContentLength, self.service()));
                     };
-                    // a `304` response describes the omitted body (RFC 9110 §8.6),
-                    // otherwise a message without DATA frames has no content
-                    // (RFC 9113 §8.1.1)
-                    if eof && v != 0 && pseudo.status != Some(StatusCode::NOT_MODIFIED) {
+                    // a message without DATA frames has no content (RFC 9113 §8.1.1)
+                    if eof && v != 0 {
                         proto_err!(stream: "content-length with empty body; stream={:?}", self.0.id);
                         return Err(Error::new(StreamError::WrongPayloadLength, self.service()));
                     }

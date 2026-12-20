@@ -259,6 +259,46 @@ async fn head_response_with_body() {
     assert_eq!(srv.reset(1).await, Reason::PROTOCOL_ERROR);
 }
 
+/// STATEMENT: `204` and `304` responses have no content: `content-length` does not count
+/// data frames and body data is rejected, per RFC 9110 §6.4.1 and RFC 9113 §8.1.1.
+///
+/// HOW:
+/// - Send a `304` declaring 15 bytes without `END_STREAM`, then an empty final data frame;
+///   assert the headers and the empty final data are received.
+/// - End a `204` declaring 15 bytes in its headers; assert the final headers are received.
+/// - Send a `204` and a `304`, each followed by a five-byte data frame; assert
+///   `StreamError::NonEmptyPayload` and a `Reason::PROTOCOL_ERROR` reset for each.
+/// - Assert the client stays open.
+#[ntex::test]
+async fn no_content_response_status() {
+    let (client, srv) = client().await;
+    let status = |id, code, hdrs, eos| {
+        srv.headers(id, frame::PseudoHeaders::response(code), hdrs, eos);
+    };
+
+    let (_snd, rcv) = request(&client, Method::GET, true).await;
+    status(1, StatusCode::NOT_MODIFIED, content_length("15"), false);
+    srv.data(1, "", true);
+    assert!(matches!(
+        next(&rcv).await,
+        MessageKind::Headers { eof: false, .. }
+    ));
+    assert!(matches!(next(&rcv).await, MessageKind::Eof(StreamEof::Data(ref d, _)) if d.is_empty()));
+
+    let (_snd, rcv) = request(&client, Method::GET, true).await;
+    status(3, StatusCode::NO_CONTENT, content_length("15"), true);
+    assert!(matches!(next(&rcv).await, MessageKind::Headers { eof: true, .. }));
+
+    for (id, code) in [(5, StatusCode::NO_CONTENT), (7, StatusCode::NOT_MODIFIED)] {
+        let (_snd, rcv) = request(&client, Method::GET, true).await;
+        status(id, code, HeaderMap::new(), false);
+        srv.data(id, "hello", true);
+        assert_eq!(stream_error(&rcv).await, StreamError::NonEmptyPayload);
+        assert_eq!(srv.reset(id).await, Reason::PROTOCOL_ERROR);
+    }
+    assert!(!client.is_closed());
+}
+
 /// STATEMENT: Frames received in invalid stream states reset the stream without closing the
 /// connection.
 ///
