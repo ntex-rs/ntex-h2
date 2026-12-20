@@ -47,6 +47,9 @@
   empty `DATA` frames that do not end their stream. Such frames are no longer
   passed to the service, so its own limit could not see them
 
+* Do not copy the next payload page when a `DATA` frame ends exactly at a page
+  boundary
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and
