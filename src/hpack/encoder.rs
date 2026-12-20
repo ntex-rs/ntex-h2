@@ -1,9 +1,10 @@
 use std::rc::Rc;
 
 use ntex_bytes::{BytesMut, SpareWriter};
-use ntex_http::{HeaderMap, StatusCode, header::HeaderName};
+use ntex_http::{HeaderMap, HeaderValue, StatusCode, header::HeaderName};
 
-use super::{Header, header::HeaderRef, huffman, table::Index, table::Table};
+use super::header::{HeaderRef, has_edge_whitespace};
+use super::{Header, huffman, table::Index, table::Table};
 
 /// Stateful HPACK header encoder.
 #[derive(Debug)]
@@ -103,6 +104,9 @@ impl Encoder {
 
     #[allow(clippy::missing_panics_doc)]
     /// Encodes a set of headers into `dst`.
+    ///
+    /// Leading and trailing whitespace of field values is not encoded, a peer
+    /// must reject it (RFC 9113 §8.2.1).
     pub fn encode<I>(&mut self, headers: I, dst: &mut BytesMut)
     where
         I: IntoIterator<Item = Header<Option<HeaderName>>>,
@@ -129,15 +133,17 @@ impl Encoder {
                 // The header does not have an associated name. This means that
                 // the name is the same as the previously yielded header. In
                 // which case, we skip table lookup and just use the same index
-                // as the previous entry.
+                // as the previous entry. The value is not indexed, so only its
+                // bytes are trimmed.
                 Err(value) => match last.as_ref() {
                     Some(LastName::Index(idx)) => {
-                        encode_not_indexed(*idx, value.as_ref(), value.is_sensitive(), &mut dst);
+                        let bytes = value.as_bytes().trim_ascii();
+                        encode_not_indexed(*idx, bytes, value.is_sensitive(), &mut dst);
                     }
                     Some(LastName::Literal(header)) => {
                         encode_not_indexed2(
                             header.name().as_slice(),
-                            value.as_ref(),
+                            value.as_bytes().trim_ascii(),
                             value.is_sensitive(),
                             &mut dst,
                         );
@@ -226,6 +232,37 @@ impl Encoder {
 
     #[inline]
     fn encode_indexed(&mut self, header: HeaderRef<'_>, dst: &mut SpareWriter<'_>) -> Index {
+        if let HeaderRef::Field { name, value } = header
+            && has_edge_whitespace(value.as_bytes())
+        {
+            return self.encode_trimmed(name, value, dst);
+        }
+        let index = self.table.index(header);
+        encode_header(index, header, dst);
+        index
+    }
+
+    /// Encodes a field without the leading and trailing whitespace of its value,
+    /// the dynamic table gets the trimmed value, so it matches the peer's table.
+    #[cold]
+    #[inline(never)]
+    fn encode_trimmed(
+        &mut self,
+        name: &HeaderName,
+        value: &HeaderValue,
+        dst: &mut SpareWriter<'_>,
+    ) -> Index {
+        let bytes = value.as_bytes();
+        let start = bytes.len() - bytes.trim_ascii_start().len();
+        let end = start + bytes.trim_ascii().len();
+        // SAFETY: a part of a valid value is valid
+        let mut trimmed =
+            unsafe { HeaderValue::from_shared_unchecked(value.as_shared().slice(start..end)) };
+        trimmed.set_sensitive(value.is_sensitive());
+        let header = HeaderRef::Field {
+            name,
+            value: &trimmed,
+        };
         let index = self.table.index(header);
         encode_header(index, header, dst);
         index
@@ -1117,6 +1154,73 @@ mod test {
             })
             .collect();
         assert_eq!(fields, vec![("x-big", long.as_str()), ("x-big", "small")]);
+    }
+
+    /// STATEMENT: Field values are encoded without leading and trailing SP and HTAB, and the
+    /// dynamic table holds the trimmed values, so it stays in sync with the peer's table.
+    ///
+    /// HOW:
+    /// - Encode `x: " \ta\t "`, a nameless `" c "`, `y: "  "`, a sensitive `z: "s "` and a
+    ///   nameless `" b"`, so both nameless values follow an indexed and a literal name. Decode
+    ///   the block with a `Decoder` and check the values are `a`, `c`, empty, `s` and `b`.
+    /// - Check the table size is that of `x: a` and `y: ""`, so the sensitive value is still not
+    ///   indexed.
+    /// - Encode `x: "a"` and `x: "a "`, check both are the dynamic index of `x: a` and decode
+    ///   to `a`.
+    #[test]
+    fn test_values_are_trimmed() {
+        let field = |name, value| (HeaderName::from_static(name), HeaderValue::from_static(value));
+        let mut decoder = crate::hpack::Decoder::new(4096);
+        let mut decode = |mut src: Bytes| {
+            let mut out = vec![];
+            decoder
+                .decode(&mut src, |h| match h {
+                    Header::Field { name, value } => out.push((name, value)),
+                    _ => panic!("unexpected header {h:?}"),
+                })
+                .unwrap();
+            out
+        };
+
+        let mut encoder = Encoder::default();
+        let mut sensitive = HeaderValue::from_static("s ");
+        sensitive.set_sensitive(true);
+        let res = encode(
+            &mut encoder,
+            vec![
+                header("x", " \ta\t "),
+                Header::Field {
+                    name: None,
+                    value: HeaderValue::from_static(" c "),
+                },
+                header("y", "  "),
+                Header::Field {
+                    name: Some(HeaderName::from_static("z")),
+                    value: sensitive,
+                },
+                Header::Field {
+                    name: None,
+                    value: HeaderValue::from_static(" b"),
+                },
+            ],
+        );
+        assert_eq!(
+            decode(res.freeze()),
+            vec![
+                field("x", "a"),
+                field("x", "c"),
+                field("y", ""),
+                field("z", "s"),
+                field("z", "b")
+            ]
+        );
+        assert_eq!(encoder.table.size(), (32 + 2) + (32 + 1));
+
+        for value in ["a", "a "] {
+            let res = encode(&mut encoder, vec![header("x", value)]);
+            assert_eq!(*res, [0x80 | 63]);
+            assert_eq!(decode(res.freeze()), vec![field("x", "a")]);
+        }
     }
 
     /// STATEMENT: The block of a shared map is copied while the dynamic table is unchanged, and
