@@ -705,6 +705,58 @@ fn te_trailers_is_case_insensitive() {
     );
 }
 
+/// STATEMENT: A header value that starts or ends with SP or HTAB makes the message malformed,
+/// also when the value comes from the HPACK dynamic table, while inner whitespace and empty
+/// values are accepted.
+///
+/// HOW:
+/// - Decode requests with an `x-a` value that has a leading or trailing SP or HTAB, or is a
+///   single SP, and assert `FrameError::MalformedMessage`.
+/// - Add `x: "b "` to the dynamic table in a malformed request, then reference it by index and
+///   assert that request is malformed too.
+/// - Decode `x-a: "a b\tc"` and an empty `x-a` value, and add `y: c` to the dynamic table and
+///   reference it, asserting the values are unchanged and the HPACK state is in sync.
+#[test]
+fn values_with_edge_whitespace_are_malformed() {
+    let codec = Codec::default();
+    let mut id = 1;
+    let mut decode = |fields: &[u8]| {
+        let mut block = REQUEST_PSEUDO.to_vec();
+        block.extend_from_slice(fields);
+        let res = codec.decode(&mut BytesMut::from(&raw_frame(1, END_HEADERS, id, &block)[..]));
+        id += 2;
+        (res, id - 2)
+    };
+
+    for value in [&b" b"[..], b"b ", b"\tb", b"b\t", b" "] {
+        let (res, id) = decode(&literal_field(b"x-a", value));
+        assert_invalid(res, frame::Kind::Headers, id, FrameError::MalformedMessage);
+    }
+
+    // `x: "b "` with incremental indexing, then by index
+    for block in [&[0x40, 1, b'x', 2, b'b', b' '][..], &[0xbe]] {
+        let (res, id) = decode(block);
+        assert_invalid(res, frame::Kind::Headers, id, FrameError::MalformedMessage);
+    }
+
+    for value in [&b"a b\tc"[..], b""] {
+        match decode(&literal_field(b"x-a", value)).0 {
+            Ok(Some(frame::Frame::Headers(hdrs))) => {
+                assert_eq!(hdrs.fields().get("x-a").unwrap().as_bytes(), value);
+            }
+            res => panic!("unexpected result: {res:?}"),
+        }
+    }
+    for block in [&[0x40, 1, b'y', 1, b'c'][..], &[0xbe]] {
+        match decode(block).0 {
+            Ok(Some(frame::Frame::Headers(hdrs))) => {
+                assert_eq!(hdrs.fields().get("y").unwrap(), "c");
+            }
+            res => panic!("unexpected result: {res:?}"),
+        }
+    }
+}
+
 /// STATEMENT: Completing a header block with a continuation preserves the original end-of-
 /// stream flag.
 ///
