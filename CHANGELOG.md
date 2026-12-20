@@ -70,6 +70,11 @@
 * `send_response` and `send_response_shared` panic on an informational status,
   which cannot be a final response (RFC 9113 §8.1)
 
+* Remove closed and expired pool connections in one pass, and prune cancelled
+  pool waiters once they are as many as live ones instead of on each
+  cancellation. Before, both cost time proportional to the square of their
+  count
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and
