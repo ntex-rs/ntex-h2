@@ -532,23 +532,23 @@ impl StreamRef {
 
     pub(crate) fn send_headers(&self, mut hdrs: Headers) {
         hdrs.set_end_headers();
-        if hdrs.is_end_stream() {
-            self.close_send();
-        } else {
-            self.0.state_send_payload();
-        }
+        let eof = hdrs.is_end_stream();
         #[cfg(feature = "trace")]
-        log::trace!(
-            "{}: send headers {hdrs:#?} eos: {:?}",
-            self.tag(),
-            hdrs.is_end_stream()
-        );
+        log::trace!("{}: send headers {hdrs:#?} eos: {eof:?}", self.tag());
 
         // a response to a HEAD request has no content (RFC 9110 §9.3.2)
         if hdrs.pseudo().method == Some(Method::HEAD) {
             self.0.content_length.set(ContentLength::Head);
         }
+
+        // encode before closing, closing the last stream of a disconnecting
+        // connection closes io and drops later frames
         self.0.con.encode(hdrs);
+        if eof {
+            self.close_send();
+        } else {
+            self.0.state_send_payload();
+        }
     }
 
     pub(crate) fn set_go_away(&self, reason: Reason) {
@@ -966,12 +966,14 @@ impl StreamRef {
                 let pseudo = PseudoHeaders::response(status);
                 self.0.con.check_header_list_size(&pseudo, headers.map())?;
 
+                // encode before closing, closing the last stream of a disconnecting
+                // connection closes io and drops later frames
+                self.0.con.encode_headers_ref(self.0.id, &pseudo, headers, eof);
                 if eof {
                     self.close_send();
                 } else {
                     self.0.state_send_payload();
                 }
-                self.0.con.encode_headers_ref(self.0.id, &pseudo, headers, eof);
                 Ok(())
             }
             HalfState::Payload => Err(Error::new(OperationError::Payload, self.0.con.service())),
@@ -1047,10 +1049,10 @@ impl StreamRef {
                         if eof {
                             let mut data = Data::new(self.0.id, Bytes::new());
                             data.set_end_stream();
-                            self.close_send();
 
-                            // write to io buffer
+                            // write to io buffer before closing, see `send_response_fields`
                             self.0.con.encode(data);
+                            self.close_send();
                         }
                         return Ok(());
                     }

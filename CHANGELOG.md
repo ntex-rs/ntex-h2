@@ -1,5 +1,11 @@
 # Changes
 
+## [4.9.1] - 2026-12-20
+
+* Send the final response `HEADERS` or empty `DATA` frame of the last stream
+  before a graceful disconnect closes the connection. Before, the frame was
+  dropped and the peer never saw the end of the response
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and
