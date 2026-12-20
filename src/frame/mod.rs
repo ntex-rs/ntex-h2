@@ -236,7 +236,8 @@ pub enum FrameError {
     #[error("An invalid stream dependency ID was provided")]
     InvalidDependencyId,
 
-    /// An invalid preface
+    /// An invalid connection preface: wrong client preface bytes, or a first
+    /// frame of unknown type.
     #[error("An invalid preface")]
     InvalidPreface,
 

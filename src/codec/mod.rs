@@ -17,6 +17,9 @@ const PUSH_PROMISE: u8 = 5;
 /// Stateful HTTP/2 frame encoder and decoder.
 ///
 /// Clones share HPACK and frame-size state.
+///
+/// The decoder skips frames of unknown type, except as the first frame, which
+/// fails with [`InvalidPreface`](crate::frame::FrameError::InvalidPreface).
 #[derive(Clone, Debug)]
 pub struct Codec(Rc<CodecInner>);
 
@@ -73,6 +76,7 @@ struct CodecInner {
     decoder_max_header_list_size: Cell<usize>,
     decoder_max_header_continuations: Cell<usize>,
     partial: RefCell<Option<Partial>>, // Partially loaded headers frame
+    first_frame: Cell<bool>,           // No frame has been decoded yet
 }
 
 impl Default for Codec {
@@ -90,6 +94,7 @@ impl Default for Codec {
             ),
             decoder_max_header_continuations: Cell::new(consts::DEFAULT_MAX_COUNTINUATIONS),
             partial: RefCell::new(None),
+            first_frame: Cell::new(true),
 
             encoder_hpack: RefCell::new(hpack::Encoder::default()),
             encoder_max_frame_size: Cell::new(frame::DEFAULT_MAX_FRAME_SIZE),
@@ -236,6 +241,17 @@ impl Decoder for Codec {
             // Parse the head
             let head = frame::Head::parse(&bytes);
             let kind = head.kind();
+
+            // The peer's first frame is part of its connection preface and must be
+            // SETTINGS (RFC 9113 §3.4). The connection checks known frames, unknown
+            // ones are skipped below, so they are rejected here.
+            if inner.first_frame.get() {
+                inner.first_frame.set(false);
+                if kind == Kind::Unknown {
+                    proto_err!(conn: "first frame has unknown type {:#x}", bytes[3]);
+                    return Err(frame::FrameError::InvalidPreface);
+                }
+            }
 
             if inner.partial.borrow().is_some() && kind != Kind::Continuation {
                 proto_err!(conn: "expected CONTINUATION, got {:?}", kind);

@@ -972,6 +972,41 @@ async fn test_first_frame_not_settings() {
     }
 }
 
+/// STATEMENT: A server rejects a frame of unknown type sent as the first frame after the client
+/// preface as an invalid connection preface (RFC 9113 §3.4).
+///
+/// HOW:
+/// - Open a raw connection and send an unknown frame of type `0xee`, then `Settings` and a
+///   `Ping`, after the preface.
+/// - Skip initial settings and window updates, then assert `GoAway` has
+///   `Reason::PROTOCOL_ERROR` and the invalid preface diagnostic instead of a `Ping` ack.
+/// - Verify the connection then reaches EOF.
+#[ntex::test]
+async fn test_first_frame_unknown() {
+    let srv = start_server().await;
+    let io = connect(srv.addr()).await;
+    let codec = Codec::default();
+    let _ = io.with_write_src(|buf| {
+        buf.extend_from_slice(&PREFACE);
+        buf.extend_from_slice(&[0, 0, 1, 0xee, 0, 0, 0, 0, 0, b'x']);
+    });
+    io.send(frame::Settings::default().into(), &codec).await.unwrap();
+    io.send(frame::Ping::new([1; 8]).into(), &codec).await.unwrap();
+
+    loop {
+        match io.recv(&codec).await.unwrap().unwrap() {
+            frame::Frame::Settings(_) | frame::Frame::WindowUpdate(_) => {}
+            frame::Frame::GoAway(res) => {
+                assert_eq!(res.reason(), Reason::PROTOCOL_ERROR);
+                assert_eq!(res.data().as_ref(), b"An invalid preface");
+                break;
+            }
+            frm => panic!("unexpected frame: {frm:?}"),
+        }
+    }
+    assert!(io.recv(&codec).await.unwrap().is_none());
+}
+
 /// STATEMENT: A server treats `RST_STREAM` for an idle stream as a connection error of type
 /// `PROTOCOL_ERROR` (RFC 9113 §6.4).
 ///

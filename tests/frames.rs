@@ -217,19 +217,26 @@ fn priority_frames() {
     }
 }
 
-/// STATEMENT: The decoder consumes unknown frame types without preventing subsequent known-
-/// frame decoding.
+/// STATEMENT: After the first frame, the decoder consumes unknown frame types without preventing
+/// subsequent known-frame decoding.
 ///
 /// HOW:
+/// - Decode a `Settings` frame first, as a peer's connection preface does.
 /// - Prefix a `Ping` frame with an unknown frame and assert its payload is decoded and the
 ///   buffer is exhausted.
 /// - Decode a buffer containing only an unknown frame and assert it is consumed with no decoded
 ///   frame.
 #[test]
 fn unknown_frames_are_skipped() {
+    let codec = Codec::default();
+    let mut buf = raw_frame(4, 0, 0, b"");
+    assert!(matches!(
+        codec.decode(&mut buf).unwrap(),
+        Some(Frame::Settings(_))
+    ));
+
     let mut buf = raw_frame(0xfa, 0xff, 5, b"ignored");
     buf.extend_from_slice(&raw_frame(6, 0, 0, b"12345678"));
-    let codec = Codec::default();
     let Some(Frame::Ping(ping)) = codec.decode(&mut buf).unwrap() else {
         panic!("expected ping")
     };
@@ -240,6 +247,21 @@ fn unknown_frames_are_skipped() {
     let mut buf = raw_frame(0x20, 0, 0, b"x");
     assert!(codec.decode(&mut buf).unwrap().is_none());
     assert!(buf.is_empty());
+}
+
+/// STATEMENT: A first frame of unknown type is an invalid connection preface (RFC 9113 §3.4).
+///
+/// HOW:
+/// - Decode an unknown frame followed by `Settings` with a new `Codec` and assert
+///   `FrameError::InvalidPreface` instead of a skipped frame.
+#[test]
+fn unknown_first_frame_is_rejected() {
+    let mut buf = raw_frame(0xee, 0, 0, b"x");
+    buf.extend_from_slice(&raw_frame(4, 0, 0, b""));
+    assert_eq!(
+        Codec::default().decode(&mut buf).unwrap_err(),
+        FrameError::InvalidPreface
+    );
 }
 
 /// STATEMENT: Settings values and acknowledgments survive encoding while unknown settings are
