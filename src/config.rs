@@ -33,8 +33,6 @@ pub struct ServiceConfig {
     pub(crate) max_headers: usize,
     /// Capacity availability timeout
     pub(crate) capacity_timeout: Option<Seconds>,
-    /// Maximum number of in-flight publish calls
-    pub(crate) max_inflight: u16,
     // /// If extended connect protocol is enabled.
     // pub extended_connect_protocol_enabled: bool,
     /// Connection timeouts
@@ -89,7 +87,6 @@ impl ServiceConfig {
             max_headers: consts::DEFAULT_MAX_HEADERS,
             max_header_continuations: consts::DEFAULT_MAX_COUNTINUATIONS,
             capacity_timeout: Some(consts::DEFAULT_CAPACITY_TIMEOUT),
-            max_inflight: consts::DEFAULT_MAX_INFLIGHT,
             handshake_timeout: Seconds(5),
             ping_timeout: Seconds(10),
             settings_timeout: Seconds(5),
@@ -380,23 +377,19 @@ impl ServiceConfig {
     }
 
     #[must_use]
-    /// Sets the maximum number of in-flight service calls of a connection.
+    #[deprecated(
+        since = "4.10.0",
+        note = "has no effect, the stream limit and flow control bound in-flight service calls"
+    )]
+    /// Has no effect.
     ///
-    /// Every received HEADERS, DATA or trailers frame is published to the
-    /// service, control events are counted as well. Once the limit is reached
-    /// the connection stops processing incoming frames until a call completes.
-    ///
-    /// The value must be between 1 and 32,767. The default value is 8,192.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `max` is not within the range specified above.
-    pub fn set_max_inflight_messages(mut self, max: u16) -> Self {
-        assert!(
-            (1..=u16::MAX / 2).contains(&max),
-            "max in-flight messages must be between 1 and 32767"
-        );
-        self.max_inflight = max;
+    /// The connection keeps reading frames while service calls are in flight,
+    /// so a call that waits for send capacity receives the peer's
+    /// `WINDOW_UPDATE`. Concurrent streams are limited by
+    /// [`set_max_concurrent_streams`](Self::set_max_concurrent_streams) and
+    /// received data by the receive windows. A publish service that is not
+    /// ready pauses reading.
+    pub fn set_max_inflight_messages(self, _: u16) -> Self {
         self
     }
 }

@@ -2849,17 +2849,17 @@ async fn test_remote_reset_cancels_data_publish() {
     assert_eq!(dropped.get(), 2, "DATA publish calls are not cancelled");
 }
 
-/// STATEMENT: The connection stops processing frames at the in-flight publish-call limit and
-/// resumes when a call completes.
+/// STATEMENT: A publish call waiting for send capacity does not stop the connection from
+/// reading the `WINDOW_UPDATE` frames that free it, even with the deprecated in-flight limit.
 ///
 /// HOW:
-/// - Configure a two-message in-flight limit and block server data handlers on a completion
-///   channel.
-/// - Send three data frames and observe two handler notifications; verify the third
-///   notification times out while both calls remain pending.
-/// - Unblock one handler and verify the third frame is then published.
+/// - Run a server with `set_max_inflight_messages(1)` and no capacity timeout whose request
+///   handler sends a 200,000-byte body, more than the client's 65,535-byte stream window.
+/// - Read the response on the client, dropping each `Data` message so its window is released.
+/// - Verify the whole body arrives within two seconds instead of stalling after the first
+///   window.
 #[ntex::test]
-async fn test_max_inflight_messages() {
+async fn test_pending_publish_reads_window_update() {
     use ntex::io::{Io, testing::IoTest};
     use ntex_h2::{Message, server};
 
@@ -2867,48 +2867,113 @@ async fn test_max_inflight_messages() {
     cli.remote_buffer_cap(1_000_000);
     srv.remote_buffer_cap(1_000_000);
 
-    let (tx, rx) = ntex::channel::mpsc::channel::<()>();
-    let (done_tx, done_rx) = ntex::channel::mpsc::channel::<()>();
-    let done_rx = Rc::new(done_rx);
+    #[allow(deprecated)]
+    let cfg = ServiceConfig::new()
+        .set_max_inflight_messages(1)
+        .set_capacity_timeout(Seconds::ZERO);
     ntex::rt::spawn(async move {
         let _ = server::Server::new(async move |msg: Message| {
-            let _ = tx.send(());
-            if matches!(msg.kind, MessageKind::Data(..)) {
-                let _ = done_rx.recv().await;
+            if matches!(msg.kind, MessageKind::Headers { .. }) {
+                let stream = msg.stream();
+                stream
+                    .send_response(http::StatusCode::OK, HeaderMap::new(), false)
+                    .unwrap();
+                stream
+                    .send_payload(Bytes::from(vec![b'x'; 200_000]), true)
+                    .await
+                    .unwrap();
             }
             Ok::<_, ()>(())
         })
-        .run(Io::new(
-            srv,
-            SharedCfg::new("SRV").add(ServiceConfig::new().set_max_inflight_messages(2)),
-        ))
+        .run(Io::new(srv, SharedCfg::new("SRV").add(cfg)))
         .await;
     });
 
     let client = SimpleClient::new(Io::new(cli, SharedCfg::default()), false, "localhost".into());
-
-    let (snd, _rcv) = client
-        .send(Method::POST, "/".into(), HeaderMap::new(), false)
+    let (_snd, rcv) = client
+        .send(Method::GET, "/".into(), HeaderMap::new(), true)
         .await
         .unwrap();
-    rx.recv().await.unwrap();
-    for _ in 0..3 {
-        snd.send_payload(Bytes::from_static(b"data"), false)
+    let received = ntex::time::timeout(Millis(2_000), async {
+        let mut received = 0;
+        loop {
+            let msg = rcv.recv().await.unwrap();
+            match msg.kind {
+                MessageKind::Headers { .. } => {}
+                MessageKind::Data(ref data, _) => received += data.len(),
+                MessageKind::Eof(ntex_h2::StreamEof::Data(ref data, _)) => {
+                    return received + data.len();
+                }
+                _ => panic!("unexpected message: {msg:?}"),
+            }
+        }
+    })
+    .await
+    .expect("response body stalled");
+    assert_eq!(received, 200_000);
+}
+
+/// STATEMENT: `DATA` frames without data that do not end the stream are not published, padded
+/// or not, and an empty final frame still ends the stream.
+///
+/// HOW:
+/// - Run a server that reports each message kind and open a POST stream with raw frames.
+/// - Send an empty `DATA` frame, a padding-only `DATA` frame, a `DATA` frame with `x`, and an
+///   empty `DATA` frame with `END_STREAM`.
+/// - Verify the server sees only the headers, the `x` data, and the empty final data.
+#[ntex::test]
+async fn test_empty_data_frames_are_not_published() {
+    use ntex::io::{Io, testing::IoTest};
+    use ntex_h2::{Message, StreamEof, server};
+
+    let (cli, srv) = IoTest::create();
+    cli.remote_buffer_cap(1_000_000);
+    srv.remote_buffer_cap(1_000_000);
+
+    let (tx, rx) = ntex::channel::mpsc::channel::<String>();
+    ntex::rt::spawn(async move {
+        let _ = server::Server::new(async move |msg: Message| {
+            let _ = tx.send(match &msg.kind {
+                MessageKind::Headers { .. } => "headers".to_string(),
+                MessageKind::Data(data, _) => format!("data {data:?}"),
+                MessageKind::Eof(StreamEof::Data(data, _)) => format!("eof {data:?}"),
+                kind => format!("{kind:?}"),
+            });
+            Ok::<_, ()>(())
+        })
+        .run(Io::new(srv, SharedCfg::new("SRV")))
+        .await;
+    });
+
+    let io = Io::new(cli, SharedCfg::default());
+    let codec = Codec::default();
+    let _ = io.with_write_src(|buf| buf.extend_from_slice(&PREFACE));
+    io.encode(frame::Settings::default().into(), &codec).unwrap();
+    let pseudo = frame::PseudoHeaders {
+        method: Some(Method::POST),
+        scheme: Some("https".into()),
+        authority: Some("localhost".into()),
+        path: Some("/".into()),
+        ..Default::default()
+    };
+    let hdrs = frame::Headers::new(frame::StreamId::CLIENT, pseudo, HeaderMap::new(), false);
+    io.send(hdrs.into(), &codec).await.unwrap();
+    let _ = io.with_write_src(|buf| {
+        // empty, padding only, one data byte, empty with END_STREAM
+        buf.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        buf.extend_from_slice(&[0, 0, 3, 0, 0x8, 0, 0, 0, 1, 2, 0, 0]);
+        buf.extend_from_slice(&[0, 0, 1, 0, 0, 0, 0, 0, 1, b'x']);
+        buf.extend_from_slice(&[0, 0, 0, 0, 0x1, 0, 0, 0, 1]);
+    });
+    io.flush(true).await.unwrap();
+
+    for expected in ["headers", "data b\"x\"", "eof b\"\""] {
+        let msg = ntex::time::timeout(Millis(1_000), rx.recv())
             .await
+            .expect("message is not published")
             .unwrap();
+        assert_eq!(msg, expected);
     }
-    sleep(Millis(100)).await;
-
-    // the third DATA frame waits for a completed publish call
-    rx.recv().await.unwrap();
-    rx.recv().await.unwrap();
-    assert!(
-        ntex::time::timeout(Millis(100), rx.recv()).await.is_err(),
-        "the in-flight limit is not applied"
-    );
-
-    done_tx.send(()).unwrap();
-    rx.recv().await.unwrap();
 }
 
 /// STATEMENT: Late headers for closed client streams are harmless, but headers for an idle

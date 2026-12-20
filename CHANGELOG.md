@@ -1,6 +1,6 @@
 # Changes
 
-## [4.9.1] - 2026-12-20
+## [4.10.0] - 2026-12-20
 
 * Send the final response `HEADERS` or empty `DATA` frame of the last stream
   before a graceful disconnect closes the connection. Before, the frame was
@@ -17,6 +17,13 @@
 * Remove the queued wake of a dropped `SimpleClient::send()` or `ready()` call
   waiting for a stream slot. Before, each dropped call kept an entry until a
   stream was released, so retries on a full connection grew memory
+
+* Keep reading frames while service calls are in flight. Before, calls waiting
+  for send capacity could fill the in-flight limit and stop the connection from
+  reading the `WINDOW_UPDATE` that frees them. Deprecate
+  `ServiceConfig::set_max_inflight_messages()`, it has no effect
+
+* Do not publish empty `DATA` frames that do not end the stream
 
 ## [4.9.0] - 2026-12-18
 
