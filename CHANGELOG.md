@@ -75,6 +75,10 @@
   cancellation. Before, both cost time proportional to the square of their
   count
 
+* Reject a peer whose first frame has an unknown type with a `PROTOCOL_ERROR`
+  invalid preface error. Before, the frame was skipped and the next frame was
+  checked as the first one (RFC 9113 §3.4)
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and
