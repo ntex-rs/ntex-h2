@@ -8,6 +8,7 @@ use ntex_util::{HashMap, HashSet, spawn};
 use crate::connection::{Connection, ConnectionState};
 use crate::stream::StreamRef;
 
+/// Number of drained buckets kept for reuse.
 const CAP: usize = 4;
 /// Larger drained buckets are released instead of being kept for reuse.
 const MAX_CACHED_CAPACITY: usize = 128;
@@ -35,7 +36,9 @@ thread_local! {
 
 struct Inner {
     running: Cell<bool>,
+    // instant of tick `0`
     base: Cell<Instant>,
+    // current tick, in seconds since `base`
     current: Cell<u32>,
     next_id: Cell<u64>,
     storage: RefCell<InnerMut>,
@@ -43,7 +46,9 @@ struct Inner {
 
 struct InnerMut {
     cache: VecDeque<HashSet<StreamRef>>,
+    // stream capacity deadlines
     streams: HashMap<StreamRef, u32>,
+    // streams by deadline, stale entries are skipped on expiry
     notifications: BTreeMap<u32, HashSet<StreamRef>>,
     // connection keep-alive and settings deadlines, keyed by connection id
     connections: HashMap<u64, ConnectionTimer>,
@@ -102,7 +107,7 @@ impl InnerMut {
         self.notifications.is_empty() && self.deadlines.is_empty()
     }
 
-    /// Keeps a drained bucket for reuse, burst-sized buckets are released.
+    /// Keeps a drained bucket for reuse; burst-sized buckets are released.
     fn recycle(&mut self, items: HashSet<StreamRef>) {
         debug_assert!(items.is_empty());
         if self.cache.len() < CAP && items.capacity() <= MAX_CACHED_CAPACITY {
@@ -112,8 +117,8 @@ impl InnerMut {
 }
 
 pub(crate) fn unregister(io: &StreamRef) {
-    // streams are unregistered on drop, thread local storage can be destroyed
-    // already on thread shutdown, a stale entry of a busy storage only expires
+    // thread-local storage can be destroyed already on thread shutdown. A busy
+    // storage keeps the stale entry until its deadline.
     let _ = TIMER.try_with(|timer| {
         if let Ok(mut inner) = timer.storage.try_borrow_mut() {
             inner.unregister(io);
@@ -125,11 +130,9 @@ pub(crate) fn register(timeout: Seconds, io: &StreamRef) {
     TIMER.with(|timer| {
         timer.update_current();
 
-        // insert handle
         let hnd = timer.current.get() + u32::from(timeout.0);
         let mut inner = timer.storage.borrow_mut();
 
-        // insert key
         if let Some(item) = inner.notifications.range_mut(hnd..=hnd).next() {
             item.1.insert(io.clone());
         } else {
@@ -138,6 +141,7 @@ pub(crate) fn register(timeout: Seconds, io: &StreamRef) {
             inner.notifications.insert(hnd, items);
         }
 
+        // a re-registered stream leaves its previous bucket
         if let Some(key) = inner.streams.get(io).copied()
             && key != hnd
             && let Some(items) = inner.notifications.get_mut(&key)
@@ -151,8 +155,9 @@ pub(crate) fn register(timeout: Seconds, io: &StreamRef) {
     });
 }
 
-/// Registers connection settings and keep-alive deadlines, a zero timeout
-/// disables the corresponding deadline.
+/// Registers connection settings and keep-alive deadlines.
+///
+/// A zero timeout disables the corresponding deadline.
 ///
 /// Returns the connection timer id, or `0` if both deadlines are disabled.
 pub(crate) fn register_connection(con: Weak<ConnectionState>, settings: Seconds, ping: Seconds) -> u64 {
@@ -190,8 +195,8 @@ pub(crate) fn register_connection(con: Weak<ConnectionState>, settings: Seconds,
 /// Removes connection deadlines and releases the connection reference.
 pub(crate) fn unregister_connection(id: u64) {
     if id != 0 {
-        // thread local storage can be destroyed already on thread shutdown,
-        // a busy storage drops the stale entry on its next deadline
+        // thread-local storage can be destroyed already on thread shutdown. A
+        // busy storage drops the stale entry once its deadlines expire.
         let _ = TIMER.try_with(|timer| {
             if let Ok(mut inner) = timer.storage.try_borrow_mut() {
                 inner.connections.remove(&id)
@@ -312,7 +317,7 @@ async fn driver() {
             current
         });
 
-        // notify streams and connections outside of the storage borrow, a timeout
+        // notify streams and connections outside of the storage borrow; a timeout
         // can fail other streams and unregister their timers
         for io in streams.drain(..) {
             io.capacity_timeout();
@@ -445,6 +450,29 @@ mod tests {
         assert!(items.capacity() <= MAX_CACHED_CAPACITY);
         inner.recycle(items);
         assert_eq!(inner.cache.len(), 1);
+    }
+
+    /// STATEMENT: The driver's notification buffers release burst capacity once less than a
+    /// quarter of it is used, and keep it otherwise.
+    ///
+    /// HOW:
+    /// - Call `shrink_vec` on a buffer with capacity above `SHRINK_MIN_CAPACITY` and ten items,
+    ///   and verify its capacity drops below `SHRINK_MIN_CAPACITY` and the items are kept.
+    /// - Call it on a buffer of the same capacity filled to half and verify the capacity is
+    ///   unchanged.
+    #[test]
+    fn shrink_vec_releases_unused_burst_capacity() {
+        let mut items: Vec<usize> = Vec::with_capacity(SHRINK_MIN_CAPACITY * 4);
+        items.extend(0..10);
+        shrink_vec(&mut items);
+        assert!(items.capacity() < SHRINK_MIN_CAPACITY);
+        assert_eq!(items, (0..10).collect::<Vec<_>>());
+
+        let mut items: Vec<usize> = Vec::with_capacity(SHRINK_MIN_CAPACITY * 4);
+        let capacity = items.capacity();
+        items.extend(0..capacity / 2);
+        shrink_vec(&mut items);
+        assert_eq!(items.capacity(), capacity);
     }
 
     /// STATEMENT: The timer driver releases the connection map capacity left by a burst once

@@ -1,8 +1,8 @@
-//! HTTP/2 clients and connections pool.
+//! HTTP/2 clients and connection pool.
 //!
-//! [`SimpleClient`] manages one established HTTP/2 connection. [`Client`]
-//! maintains a pool of connections, while [`Connector`] adapts an ntex
-//! connector service into a `SimpleClient`.
+//! [`SimpleClient`] runs one HTTP/2 connection over an established transport. [`Client`]
+//! is a pool of such connections. [`Connector`] is a service that opens a transport with
+//! an ntex connector and returns a `SimpleClient`.
 use std::io;
 
 use ntex_error::ErrorDiagnostic;
@@ -37,7 +37,10 @@ pub enum ClientError {
     /// HTTP/2 frame codec error.
     #[error("Http/2 codec error: {0}")]
     Frame(#[from] frame::FrameError),
-    /// The connection was not established within the handshake timeout.
+    /// The connection was not established in time.
+    ///
+    /// See [`ServiceConfig::set_handshake_timeout`](crate::ServiceConfig::set_handshake_timeout)
+    /// for [`Connector`] and [`ClientBuilder::connect_timeout`] for [`Client`].
     #[error("Handshake timeout")]
     HandshakeTimeout,
     /// The transport connection failed.
@@ -47,7 +50,10 @@ pub enum ClientError {
         #[source]
         ConnectError,
     ),
-    /// The peer disconnected, or the connection was dropped.
+    /// An I/O error, or a canceled wait for a pool connection.
+    ///
+    /// The pool returns it if a pending connection attempt or wait is canceled, for example
+    /// when the runtime stops.
     #[error("Peer disconnected")]
     Disconnected(
         #[from]

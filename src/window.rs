@@ -1,18 +1,19 @@
 #![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 use crate::frame::WindowSize;
 
+/// Flow-control window of a stream or connection, for either direction.
 #[derive(Copy, Clone, Debug)]
 pub(super) struct Window {
-    /// Window the peer knows about.
+    /// Window size as both endpoints account for it.
     ///
-    /// This can go negative if a `SETTINGS_INITIAL_WINDOW_SIZE` is received.
+    /// It goes negative when a lower `SETTINGS_INITIAL_WINDOW_SIZE` takes effect
+    /// after part of the window is used (RFC 9113 §6.9.2).
     ///
-    /// For example, say the peer sends a request and uses 32kb of the window.
-    /// We send a `SETTINGS_INITIAL_WINDOW_SIZE` of 16kb. The peer has to adjust
-    /// its understanding of the capacity of the window, and that would be:
+    /// For example, the peer sends a request and uses 32 KiB of the window. We
+    /// then send a `SETTINGS_INITIAL_WINDOW_SIZE` of 16 KiB. The window becomes:
     ///
     /// ```notrust
-    /// default (64kb) - used (32kb) - settings_diff (64kb - 16kb): -16kb
+    /// default (64 KiB) - used (32 KiB) - settings_diff (64 KiB - 16 KiB): -16 KiB
     /// ```
     pub(crate) window_size: i32,
 }
@@ -23,7 +24,7 @@ impl Window {
     }
 
     #[allow(clippy::cast_sign_loss)]
-    /// Returns the window size as known by the peer
+    /// Returns the window size, or `0` if the window is negative.
     pub(super) const fn window_size(self) -> WindowSize {
         if self.window_size < 0 {
             0
@@ -32,13 +33,11 @@ impl Window {
         }
     }
 
-    /// If a `WINDOW_UPDATE` frame should be sent, returns a positive number
-    /// representing the increment to be used.
+    /// Raises a receive window to `max_size` minus `cap`, the received data not
+    /// consumed yet, and returns the increment to send in a `WINDOW_UPDATE`.
     ///
-    /// If there is no available bytes to be reclaimed, or the number of
-    /// available bytes does not reach the threshold, this returns `None`.
-    ///
-    /// This represents pending outbound `WINDOW_UPDATE` frames.
+    /// Returns `None` and leaves the window unchanged if the increment is not
+    /// positive or is below `threshold_size`.
     pub(super) fn update(
         &mut self,
         cap: WindowSize,
@@ -59,9 +58,10 @@ impl Window {
         }
     }
 
-    /// Increase the window size.
+    /// Increases the window size.
     ///
-    /// This is called after receiving a `WINDOW_UPDATE` frame
+    /// Used for a received `WINDOW_UPDATE` and for a higher initial window size.
+    /// Fails if the size overflows `i32`.
     pub(super) fn inc(self, sz: i32) -> Result<Self, ()> {
         let (val, overflow) = self.window_size.overflowing_add(sz);
 
@@ -74,10 +74,10 @@ impl Window {
         Ok(Self::new(val))
     }
 
-    /// Decrement the window size.
+    /// Decreases the window size.
     ///
-    /// This is called after receiving a `SETTINGS` frame with a lower
-    /// `INITIAL_WINDOW_SIZE` value.
+    /// Used for sent or received data and for a lower initial window size. The
+    /// result can be negative.
     pub(super) fn dec(self, sz: WindowSize) -> Self {
         log::trace!("dec_window; sz={}; window={}", sz, self.window_size);
         Self::new(self.window_size - sz.cast_signed())

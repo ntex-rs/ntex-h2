@@ -12,7 +12,12 @@ use crate::client::{ClientError, SimpleClient, stream::InflightStorage};
 use crate::config::ServiceConfig;
 
 #[derive(Debug)]
-/// Service that establishes an HTTP/2 client connection.
+/// Service that opens a transport and returns a [`SimpleClient`] for it.
+///
+/// The address host is the `:authority` of requests. Opening the transport, including a TLS
+/// handshake done by the transport connector, is limited by
+/// [`ServiceConfig::set_handshake_timeout`](crate::ServiceConfig::set_handshake_timeout) and
+/// fails with [`ClientError::HandshakeTimeout`].
 pub struct Connector<A: Address, S> {
     svc: S,
     secure: bool,
@@ -52,7 +57,7 @@ where
     #[must_use]
     /// Sets whether requests of the resulting client use the `https` `:scheme`.
     ///
-    /// Default is `false`, requests use the `http` `:scheme`.
+    /// The default is `false`: requests use the `http` `:scheme`.
     pub fn secure(mut self, secure: bool) -> Self {
         self.secure = secure;
         self
@@ -60,6 +65,9 @@ where
 
     #[must_use]
     /// Replaces the underlying transport connector.
+    ///
+    /// The connector must return a transport ready for the HTTP/2 connection preface, for
+    /// example a TLS stream that negotiated `h2` with ALPN.
     pub fn connector<U>(self, svc: impl IntoService<U, SharedCfg, Connect<A>>) -> Connector<A, U>
     where
         U: Service<SharedCfg, Connect<A>, Error = Error<ConnectError>>,
@@ -135,7 +143,7 @@ where
 }
 
 pin_project_lite::pin_project! {
-    /// Connect future, maps the handshake timeout to an error.
+    /// Connect future that maps the handshake timeout to an error.
     struct ConnectFut<F> {
         #[pin]
         fut: F,

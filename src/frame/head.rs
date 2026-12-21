@@ -32,7 +32,7 @@ pub enum Kind {
     WindowUpdate = 8,
     /// `CONTINUATION` frame.
     Continuation = 9,
-    /// Unsupported frame type, `PUSH_PROMISE` or an extension frame.
+    /// Unsupported frame type: `PUSH_PROMISE` or an extension frame.
     Unknown,
 }
 
@@ -48,7 +48,13 @@ impl Head {
         }
     }
 
-    /// Parse an HTTP/2 frame header
+    /// Parses a frame header, without its length field.
+    ///
+    /// The reserved bit of the stream ID is ignored.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `header` is shorter than 9 bytes.
     pub fn parse(header: &[u8]) -> Head {
         let (stream_id, _) = StreamId::parse(&header[5..]);
 
@@ -59,7 +65,7 @@ impl Head {
         }
     }
 
-    /// Returns the stream id, 0 for connection-level frames.
+    /// Returns the stream ID, 0 for connection-level frames.
     pub fn stream_id(&self) -> StreamId {
         self.stream_id
     }
@@ -80,6 +86,8 @@ impl Head {
     }
 
     /// Returns the encoded frame header for a payload of `payload_len` bytes.
+    ///
+    /// Only the low 24 bits of `payload_len` are encoded.
     #[inline]
     pub(crate) fn to_bytes(self, payload_len: usize) -> [u8; HEADER_LEN] {
         let len = (payload_len as u32).to_be_bytes();
@@ -101,7 +109,7 @@ impl Head {
 // ===== impl Kind =====
 
 impl Kind {
-    /// Converts a frame type byte, unsupported types map to [`Kind::Unknown`].
+    /// Converts a frame type byte. Unsupported types map to [`Kind::Unknown`].
     pub fn new(byte: u8) -> Kind {
         match byte {
             0 => Kind::Data,
@@ -124,7 +132,7 @@ mod tests {
 
     use super::*;
 
-    /// STATEMENT: A frame header encodes as a 24-bit length, type, flags and 31-bit stream id.
+    /// STATEMENT: A frame header encodes as a 24-bit length, type, flags and 31-bit stream ID.
     ///
     /// HOW:
     /// - Encode a HEADERS head with flag `0x5` on stream `0x0102_0304` for a `0x0A_0B0C` payload.

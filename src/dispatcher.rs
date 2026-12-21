@@ -21,7 +21,7 @@ fn boxed<'a, T>(fut: impl Future<Output = T> + 'a) -> BoxFuture<'a, T> {
     Box::pin(fut)
 }
 
-/// Amqp server dispatcher service.
+/// HTTP/2 connection dispatcher service, for both client and server.
 pub(crate) struct Dispatcher<Err, PErr> {
     inner: Rc<Inner<Err, PErr>>,
     connection: RecvHalfConnection,
@@ -33,7 +33,7 @@ struct Inner<Err, PErr> {
     control: Option<Pipeline<Control<PErr>, ControlAck, Err>>,
     connection: Connection,
     disconnected: Cell<bool>,
-    /// A service failed, the connection is released and closed.
+    /// A service failed; the connection is released and closed.
     failed: Cell<bool>,
 }
 
@@ -93,8 +93,8 @@ impl<Err: 'static, PErr: 'static> Dispatcher<Err, PErr> {
                         "{}: Failed to handle frame, err: {kind:?} stream: {stream:?}",
                         stream.tag(),
                     );
-                    // streams are removed once both sides are closed,
-                    // a queried stream is always reset
+                    // the stream is still tracked, so a side is open and
+                    // `RST_STREAM` is always sent
                     stream.reset_silent(kind.reason());
                 }
                 publish(Message::error(kind, &stream), stream, &self.inner).await
@@ -118,7 +118,7 @@ impl<Err: 'static, PErr: 'static> Dispatcher<Err, PErr> {
         streams: HashMap<StreamId, StreamRef>,
         err: &Error<OperationError>,
     ) {
-        // notifications are independent, a stalled handler must not delay or
+        // notifications are independent; a stalled handler must not delay or
         // retain the remaining streams
         for stream in streams.into_values() {
             let call = self
@@ -131,11 +131,11 @@ impl<Err: 'static, PErr: 'static> Dispatcher<Err, PErr> {
         }
     }
 
-    /// Releases the open streams, sends `GOAWAY` and closes the connection
+    /// Fails the open streams, sends `GOAWAY` and closes the connection
     /// once a service fails.
     ///
-    /// The dispatcher delivers no further items, pending handlers must not
-    /// block the shutdown.
+    /// The dispatcher delivers no further items, so stream notifications are
+    /// spawned and do not block the shutdown.
     fn service_failed(&self) {
         if self.inner.failed.replace(true) {
             return;
@@ -164,7 +164,8 @@ impl<Err: 'static, PErr: 'static> Dispatcher<Err, PErr> {
                 .await
             }
             Err(Either::Right(errs)) => {
-                // handle stream errors
+                // stream receive windows overflowed when the local initial
+                // window size took effect
                 for err in errs {
                     let (stream, kind) = err.into_inner();
                     stream.set_failed_stream(kind.clone().map(OperationError::from));
@@ -188,7 +189,7 @@ impl<Err: 'static, PErr: 'static> Dispatcher<Err, PErr> {
             streams,
             &Error::new(ConnectionError::GoAway(reason), self.connection.service()),
         );
-        // remaining streams complete, connection closes when they are done
+        // remaining streams complete; the connection closes when they are done
         go_away(Control::go_away(frm), &self.inner).await
     }
 
@@ -289,15 +290,16 @@ where
         };
 
         match (res1, res2) {
-            // control service is failed, connection events cannot be handled.
-            // The dispatcher stop item waits for readiness, so it is not
-            // delivered while the failure persists.
+            // the control service failed, so connection events cannot be
+            // handled. The dispatcher stop item waits for readiness, so it is
+            // not delivered while the failure persists.
             (_, Err(e)) => {
                 self.service_failed();
                 Err(e)
             }
-            // publish service is failed, streams cannot be processed.
-            // control service decides on GOAWAY frame, connection is closed
+            // the publish service failed, so streams cannot be processed. The
+            // control service decides on the `GOAWAY` frame, then the
+            // connection is closed.
             (Err(e), Ok(())) => {
                 self.connection.disconnect();
                 control(
@@ -383,7 +385,8 @@ where
     Err: 'static,
     PErr: 'static,
 {
-    // the final message of a reset stream is always published
+    // only peer-initiated streams are watched for resets; a failed stream
+    // is not, so its final message is always published
     let watch_reset = stream.is_remote() && !stream.has_error();
     // created eagerly so the future does not retain `msg`
     let call = inner.publish.call(msg);
@@ -413,7 +416,8 @@ where
                     return Poll::Ready(Some(result));
                 }
 
-                // A reset or I/O close during the first poll predates registration.
+                // the waiter registers only now; check for a reset or I/O close
+                // during the first poll
                 let _ = waiter.poll_ready(cx);
                 return if stream.is_reset() {
                     Poll::Ready(None)
@@ -422,10 +426,10 @@ where
                 };
             }
 
-            // the stream is reset or the connection is closed during the call,
-            // the request body can outlive the response. A closed io keeps the
-            // waiter ready without registering, the dispatcher fails the stream
-            // later and wakes nothing.
+            // stop the call once the stream is reset or the connection is
+            // closed; the request body can outlive the response. A closed io
+            // keeps the waiter ready without registering, because the
+            // dispatcher fails the stream later and wakes nothing.
             while waiter.poll_ready(cx).is_ready() {
                 if stream.is_reset() {
                     log::trace!("{}: Stream is closed {:?}", stream.tag(), stream.id());
@@ -436,8 +440,8 @@ where
         })
         .await;
 
-        // a stream reset by the local side gets the final message,
-        // the publish call is dropped or completed
+        // a stream reset by the local side gets the final message once the
+        // publish call is dropped or completed
         match result {
             Some(Err(e)) => Err(e),
             _ => match stream.take_local_close() {
@@ -479,8 +483,8 @@ where
     {
         Some(ctl.call(pkt))
     } else {
-        // control service is already notified (graceful GOAWAY)
-        // or it is not set, use default response
+        // the control service is already notified (graceful `GOAWAY`) or it
+        // is not set; use the default response
         default_ack(pkt, inner);
         inner.connection.close();
         None
@@ -515,7 +519,7 @@ where
     }
 }
 
-/// Sends the default response for a control event that is not passed to control service.
+/// Sends the default response for a control event that is not passed to the control service.
 fn default_ack<Err, PErr>(pkt: Control<PErr>, inner: &Inner<Err, PErr>) {
     if inner.control.is_none() {
         log::trace!(
@@ -562,7 +566,7 @@ where
                 Ok(None)
             }
             Err(err) => {
-                // we cannot handle control service errors, close connection
+                // control service errors cannot be handled; close the connection
                 inner.connection.encode(
                     GoAway::new(Reason::INTERNAL_ERROR)
                         .set_last_stream_id(inner.connection.last_stream_id()),

@@ -1,22 +1,23 @@
 //! Client pool behavior over in-memory connections.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     future::{Future, poll_fn},
     rc::Rc,
     sync::{Arc, atomic::AtomicUsize, atomic::Ordering},
     task::{Context, Poll, Wake, Waker},
 };
 
+use ntex::http::header::{HeaderName, HeaderValue};
 use ntex::http::{HeaderMap, Method};
 use ntex::io::{Io, IoBoxed, testing::IoTest};
-use ntex::service::cfg::SharedCfg;
-use ntex::time::{Millis, sleep, timeout};
+use ntex::service::{Ctx, Pipeline, Service, cfg::SharedCfg};
+use ntex::time::{Millis, Seconds, sleep, timeout};
 use ntex::util::{BytePages, Bytes, BytesMut};
 use ntex_codec::{Decoder, Encoder};
-use ntex_h2::client::{Client, ClientError, SimpleClient};
+use ntex_h2::client::{Client, ClientError, Connector, SimpleClient};
 use ntex_h2::frame::{self, Frame, Reason};
-use ntex_h2::{Codec, ConnectionError};
-use ntex_net::connect::ConnectError;
+use ntex_h2::{Codec, ConnectionError, OperationError, ServiceConfig};
+use ntex_net::connect::{Connect, ConnectError};
 
 type Peers = Rc<RefCell<Vec<IoTest>>>;
 
@@ -646,4 +647,175 @@ async fn skip_unknown_streams() {
             );
         }
     }
+}
+
+/// STATEMENT: A request rejected by the selected connection is returned from `Client::send` as
+/// the operation error that caused it.
+///
+/// HOW:
+/// - Let the peer advertise a ten-stream limit and a 64-byte `SETTINGS_MAX_HEADER_LIST_SIZE`,
+///   and wait for the stream limit to apply.
+/// - Send a request through the pool with a 100-byte header value.
+/// - Assert the error is `ClientError::Operation` with `OperationError::HeaderListTooLarge`
+///   and a limit of 64, and the connection stays open with no active streams.
+#[ntex::test]
+async fn pool_send_returns_operation_error() {
+    let mut settings = settings(Some(10));
+    settings.set_max_header_list_size(Some(64));
+    let peers = Peers::default();
+    let p = peers.clone();
+    let pool = Client::builder("localhost")
+        .connector(async move |_| connect(&p, &settings))
+        .build(SharedCfg::default());
+    let client = pool.client().await.unwrap();
+    wait_for_stream_limit(&client, 10).await;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("x-large"),
+        HeaderValue::from_str(&"a".repeat(100)).unwrap(),
+    );
+    let err = pool
+        .send(Method::GET, "/".into(), headers, true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            *err,
+            ClientError::Operation(OperationError::HeaderListTooLarge { max: 64, .. })
+        ),
+        "{err:?}"
+    );
+    assert!(!client.is_closed());
+    assert_eq!(client.active_streams(), 0);
+}
+
+/// STATEMENT: A closed connection is removed from the pool and no longer counts toward the
+/// connection limit.
+///
+/// HOW:
+/// - Acquire the only connection of a single-connection pool, call `force_close` and wait
+///   until it is closed.
+/// - Acquire again within one second and assert a different client is returned, two
+///   connections were created in total, and the pool tracks only the new one.
+#[ntex::test]
+async fn closed_connection_is_removed() {
+    let peers = Peers::default();
+    let (p, s) = (peers.clone(), settings(None));
+    let pool = Client::builder("localhost")
+        .connection_limit(1)
+        .connector(async move |_| connect(&p, &s))
+        .build(SharedCfg::default());
+    let client1 = pool.client().await.unwrap();
+    client1.force_close();
+    timeout(Millis(1_000), async {
+        while !client1.is_closed() {
+            sleep(Millis(1)).await;
+        }
+    })
+    .await
+    .expect("connection is not closed");
+
+    let client2 = timeout(Millis(1_000), pool.client())
+        .await
+        .expect("closed connection blocks the pool")
+        .unwrap();
+    assert_ne!(client1.id(), client2.id());
+    assert_eq!(pool.stat_total_connections(), 2);
+    pool.stat_connections(|cons| {
+        assert_eq!(cons.len(), 1);
+        assert_eq!(cons[0].id(), client2.id());
+    });
+}
+
+/// STATEMENT: Requests that arrive while the pool opens its first connection wait for that
+/// attempt and share the new connection instead of failing or opening another.
+///
+/// HOW:
+/// - Use a connector that sleeps 50ms before connecting, and poll a first acquisition so it
+///   starts connecting.
+/// - Start a second acquisition while the attempt is in progress, then await both within one
+///   second.
+/// - Assert both return the same client, the connector ran once and one connection exists.
+#[ntex::test]
+async fn waiter_shares_connection_being_opened() {
+    let peers = Peers::default();
+    let (p, s) = (peers.clone(), settings(None));
+    let pool = Client::builder("localhost")
+        .connector(async move |_| {
+            sleep(Millis(50)).await;
+            connect(&p, &s)
+        })
+        .build(SharedCfg::default());
+
+    let mut first = Box::pin(pool.client());
+    poll_fn(|cx| {
+        assert!(first.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    let (first, second) = timeout(Millis(1_000), ntex::util::join(first, pool.client()))
+        .await
+        .expect("acquisition stalled");
+    assert_eq!(first.unwrap().id(), second.unwrap().id());
+    assert_eq!(peers.borrow().len(), 1);
+    assert_eq!(pool.stat_total_connections(), 1);
+}
+
+/// Fails host `unresolved`, never completes other hosts and counts `shutdown` calls.
+#[derive(Debug)]
+struct TestConnector(Rc<Cell<usize>>);
+
+impl Service<SharedCfg, Connect<&'static str>> for TestConnector {
+    type Res = IoBoxed;
+    type Error = ntex_error::Error<ConnectError>;
+
+    async fn call(
+        &self,
+        req: Connect<&'static str>,
+        _: Ctx<'_, Self, SharedCfg>,
+    ) -> Result<IoBoxed, Self::Error> {
+        match req.host() {
+            "unresolved" => Err(ConnectError::Unresolved.into()),
+            _ => std::future::pending().await,
+        }
+    }
+
+    async fn shutdown(&self, _: Ctx<'_, Self, SharedCfg>) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+/// STATEMENT: `Connector` maps a transport failure and a stalled transport to `ClientError`, and
+/// forwards `shutdown` to the transport connector.
+///
+/// HOW:
+/// - Use `TestConnector`, which fails `unresolved` with `ConnectError::Unresolved` and never
+///   completes other hosts, with a one-second handshake timeout.
+/// - Assert `unresolved` fails with `ClientError::Connect(ConnectError::Unresolved)`, and
+///   `stalled` fails with `ClientError::HandshakeTimeout`.
+/// - Shut down the pipeline and assert `TestConnector` was shut down once.
+#[ntex::test]
+async fn connector_errors_and_shutdown() {
+    let shutdown = Rc::new(Cell::new(0));
+    let cfg = SharedCfg::new("CONNECTOR")
+        .add(ServiceConfig::new().set_handshake_timeout(Seconds(1)))
+        .build();
+    let connector = Pipeline::new(cfg, Connector::new().connector(TestConnector(shutdown.clone())));
+
+    let err = connector.call("unresolved").await.unwrap_err();
+    assert!(
+        matches!(*err, ClientError::Connect(ConnectError::Unresolved)),
+        "{err:?}"
+    );
+
+    let err = timeout(Millis(3_000), connector.call("stalled"))
+        .await
+        .expect("handshake timeout is not applied")
+        .unwrap_err();
+    assert!(matches!(*err, ClientError::HandshakeTimeout), "{err:?}");
+
+    assert_eq!(shutdown.get(), 0);
+    connector.shutdown().await;
+    assert_eq!(shutdown.get(), 1);
 }

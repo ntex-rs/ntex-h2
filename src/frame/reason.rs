@@ -2,27 +2,24 @@ use std::fmt;
 
 /// HTTP/2 error codes.
 ///
-/// Error codes are used in `RST_STREAM` and `GOAWAY` frames to convey the
-/// reasons for the stream or connection error. For example,
-/// [`SendStream::send_reset`] takes a `Reason` argument. Also, the `Error` type
-/// may contain a `Reason`.
+/// `RST_STREAM` and `GOAWAY` frames carry an error code that gives the reason for the
+/// stream or connection error. For example, [`SendStream::reset`] takes a `Reason`, and
+/// [`StreamError::Reset`] and [`ConnectionError::GoAway`] report one.
 ///
-/// Error codes share a common code space. Some error codes apply only to
-/// streams, others apply only to connections, and others may apply to either.
-/// See [RFC 9113] for more information.
-///
-/// See [Error Codes in the spec][spec].
+/// Stream and connection errors share one code space. Unknown codes are valid and must not
+/// trigger special behavior. See [Error Codes][spec] (RFC 9113 §7).
 ///
 /// [spec]: https://www.rfc-editor.org/rfc/rfc9113#section-7
-/// [`SendStream::send_reset`]: crate::client::SendStream::reset
+/// [`SendStream::reset`]: crate::client::SendStream::reset
+/// [`StreamError::Reset`]: crate::StreamError::Reset
+/// [`ConnectionError::GoAway`]: crate::ConnectionError::GoAway
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub struct Reason(u32);
 
 impl Reason {
     /// The associated condition is not a result of an error.
     ///
-    /// For example, a GOAWAY might include this code to indicate graceful
-    /// shutdown of a connection.
+    /// For example, a `GOAWAY` frame with this code signals graceful shutdown.
     pub const NO_ERROR: Reason = Reason(0);
     /// The endpoint detected an unspecific protocol error.
     ///
@@ -32,8 +29,8 @@ impl Reason {
     pub const INTERNAL_ERROR: Reason = Reason(2);
     /// The endpoint detected that its peer violated the flow-control protocol.
     pub const FLOW_CONTROL_ERROR: Reason = Reason(3);
-    /// The endpoint sent a SETTINGS frame but did not receive a response in
-    /// a timely manner.
+    /// The endpoint sent a `SETTINGS` frame but did not receive a response in a timely
+    /// manner.
     pub const SETTINGS_TIMEOUT: Reason = Reason(4);
     /// The endpoint received a frame after a stream was half-closed.
     pub const STREAM_CLOSED: Reason = Reason(5);
@@ -42,7 +39,7 @@ impl Reason {
     /// The endpoint refused the stream prior to performing any application
     /// processing.
     pub const REFUSED_STREAM: Reason = Reason(7);
-    /// Used by the endpoint to indicate that the stream is no longer needed.
+    /// The endpoint indicates that the stream is no longer needed.
     pub const CANCEL: Reason = Reason(8);
     /// The endpoint is unable to maintain the header compression context for
     /// the connection.

@@ -12,23 +12,20 @@ pub struct Priority {
 /// Stream dependency, carried by `PRIORITY` and `HEADERS` frames.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct StreamDependency {
-    /// The ID of the stream dependency target
     dependency_id: StreamId,
 
-    /// The weight for the stream. The value exposed (and set) here is always in
-    /// the range [0, 255], instead of [1, 256] (as defined in section 5.3.2.)
-    /// so that the value fits into a `u8`.
+    /// Priority weight minus one, as sent on the wire: 0-255 for weights 1-256
+    /// (RFC 7540 §5.3.2)
     weight: u8,
 
-    /// True if the stream dependency is exclusive.
     is_exclusive: bool,
 }
 
 impl Priority {
     /// Parses a `PRIORITY` frame payload.
     ///
-    /// Fails with [`FrameError::InvalidDependencyId`] if the stream depends
-    /// on itself.
+    /// Fails with [`FrameError::InvalidPayloadLength`] if the payload is not 5 bytes, and
+    /// with [`FrameError::InvalidDependencyId`] if the stream depends on itself.
     pub fn load(head: Head, payload: &[u8]) -> Result<Self, FrameError> {
         let dependency = StreamDependency::load(payload)?;
 
@@ -52,7 +49,7 @@ impl From<Priority> for Frame {
 // ===== impl StreamDependency =====
 
 impl StreamDependency {
-    /// Creates a stream dependency, `weight` is the priority weight minus one.
+    /// Creates a stream dependency; `weight` is the priority weight minus one.
     pub fn new(dependency_id: StreamId, weight: u8, is_exclusive: bool) -> Self {
         StreamDependency {
             dependency_id,
@@ -61,16 +58,17 @@ impl StreamDependency {
         }
     }
 
-    /// Parses the 5-byte stream dependency.
+    /// Parses the 5-byte stream dependency field.
+    ///
+    /// Fails with [`FrameError::InvalidPayloadLength`] if `src` is not 5 bytes.
     pub fn load(src: &[u8]) -> Result<Self, FrameError> {
         if src.len() != 5 {
             return Err(FrameError::InvalidPayloadLength);
         }
 
-        // Parse the stream ID and exclusive flag
+        // The high bit is the exclusive flag
         let (dependency_id, is_exclusive) = StreamId::parse(&src[..4]);
 
-        // Read the weight
         let weight = src[4];
 
         Ok(StreamDependency::new(dependency_id, weight, is_exclusive))

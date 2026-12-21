@@ -35,8 +35,8 @@ fn encode(codec: &Codec, frm: Frame) -> BytesMut {
 /// errors.
 ///
 /// HOW:
-/// - Build cases covering invalid settings, stream identifiers, payload lengths, padding,
-///   continuation ordering, and HPACK encodings.
+/// - Build cases covering invalid settings, stream identifiers, payload lengths (including a
+///   `GoAway` shorter than 8 octets), padding, continuation ordering, and HPACK encodings.
 /// - Decode each case with a fresh codec and assert its exact `FrameError`, rejecting any
 ///   successful decode.
 #[test]
@@ -79,6 +79,7 @@ fn malformed_frames_are_connection_errors() {
         (raw_frame(3, 0, 1, &[0; 5]), FrameError::InvalidPayloadLength),
         // GOAWAY
         (raw_frame(7, 0, 1, &[0; 8]), FrameError::InvalidStreamId),
+        (raw_frame(7, 0, 0, &[0; 7]), FrameError::BadFrameSize),
         // PRIORITY
         (raw_frame(2, 0, 0, &[0, 0, 0, 3, 16]), FrameError::InvalidStreamId),
         // DATA, padded
@@ -326,6 +327,23 @@ fn settings_roundtrip() {
     };
     assert!(decoded.is_ack());
     assert!(format!("{decoded:?}").contains("ACK"));
+}
+
+/// STATEMENT: A decoded `SETTINGS_HEADER_TABLE_SIZE` is re-encoded with identifier 1 and the
+/// same value.
+///
+/// HOW:
+/// - Decode a raw `Settings` frame containing only setting 1 with value 2048 and assert
+///   `header_table_size` is `Some(2048)`.
+/// - Encode the decoded frame and assert the output equals the raw input frame.
+#[test]
+fn settings_header_table_size_reencoded() {
+    let raw = raw_frame(4, 0, 0, &setting(1, 2048));
+    let Some(Frame::Settings(decoded)) = decode(raw.clone()).unwrap() else {
+        panic!("expected settings")
+    };
+    assert_eq!(decoded.header_table_size(), Some(2048));
+    assert_eq!(encode(&Codec::default(), decoded.into()), raw);
 }
 
 /// STATEMENT: A decoded `Settings` frame that repeats a value unchanged equals the settings

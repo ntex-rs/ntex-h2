@@ -1,10 +1,9 @@
-//! Extensions specific to the HTTP/2 protocol.
+//! The `:protocol` pseudo-header (RFC 8441).
 use std::fmt;
 
 use ntex_bytes::ByteString;
 
-/// Represents the `:protocol` pseudo-header used by
-/// the [Extended CONNECT Protocol].
+/// Value of the `:protocol` pseudo-header used by the [Extended CONNECT Protocol].
 ///
 /// [Extended CONNECT Protocol]: https://datatracker.ietf.org/doc/html/rfc8441#section-4
 #[derive(Clone, Eq, PartialEq)]

@@ -119,7 +119,7 @@ impl Drop for Capacity {
     }
 }
 
-/// State related to a stream's content-length validation
+/// Content-length validation state of the receive side.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(super) enum ContentLength {
     Omitted,
@@ -133,10 +133,10 @@ pub(super) enum ContentLength {
 /// Only one task at a time may send payload or wait for send capacity on a
 /// stream, see [`send_pages`](Self::send_pages) and
 /// [`send_capacity`](Self::send_capacity). The stream keeps a single send
-/// waker, so a second concurrent sender or capacity waiter replaces the
-/// first one's waker and ends its capacity wait. A send or capacity future
-/// may move to another task between polls, the stream then wakes the task
-/// that polled it last.
+/// waker: a second concurrent sender or capacity waiter replaces the waker of
+/// the first one, and completing or dropping either wait ends the other. A
+/// send or capacity future may move to another task between polls; the stream
+/// wakes the task that polled it last.
 #[derive(Clone, Debug)]
 pub struct StreamRef(pub(crate) Rc<StreamState>);
 
@@ -154,7 +154,7 @@ bitflags::bitflags! {
 }
 
 pub(crate) struct StreamState {
-    /// The h2 stream identifier
+    /// HTTP/2 stream identifier
     id: StreamId,
     flags: Cell<StreamFlags>,
     content_length: Cell<ContentLength>,
@@ -170,9 +170,9 @@ pub(crate) struct StreamState {
     claim: Cell<WindowSize>,
     /// connection window updates count when the capacity timer was armed
     capacity_epoch: Cell<u32>,
-    /// Connection config
+    /// Owning connection
     pub(crate) con: Connection,
-    /// error state
+    /// Error returned by later stream operations
     error: Cell<Option<Error<OperationError>>>,
     /// final message for a stream reset by the local side
     local_close: Cell<Option<StreamError>>,
@@ -307,7 +307,7 @@ impl StreamState {
         }
     }
 
-    /// data received, update receive window size
+    /// Records received data and shrinks the stream and connection receive windows.
     fn received_data_added(&self, size: u32) {
         let cap = self.recv_size.get();
         self.recv_size.set(cap + size);
@@ -325,7 +325,8 @@ impl StreamState {
         self.con.data_received(size);
     }
 
-    /// check and update receive window size
+    /// Releases consumed data and sends `WINDOW_UPDATE` frames when a window reaches its
+    /// update threshold.
     fn received_data_consumed(&self, consumed: u32) {
         let cap = self.recv_size.get();
         let size = cap - consumed;
@@ -361,7 +362,7 @@ impl StreamState {
 
     /// Returns the receive window limit and its update threshold.
     ///
-    /// Until the peer acknowledges local settings, its windows start from the
+    /// Until the peer acknowledges local settings, stream windows start from the
     /// default initial window, and the acknowledgment grants the configured
     /// increase to every open stream. A larger limit before it would grant the
     /// increase twice.
@@ -380,8 +381,7 @@ impl StreamState {
 
 impl StreamRef {
     pub(crate) fn new(id: StreamId, remote: bool, con: Connection) -> Self {
-        // if peer has accepted settings, we can use local config window size
-        // otherwise use default window size
+        // the configured window applies once the peer acknowledges local settings
         let recv_window = if con.settings_processed() {
             Window::new(con.config().window_sz)
         } else {
@@ -429,7 +429,11 @@ impl StreamRef {
         self.0.flags.get().contains(StreamFlags::REMOTE)
     }
 
-    /// Returns `true` if the stream has entered a failed state.
+    /// Returns `true` if the stream failed.
+    ///
+    /// A stream fails when its connection fails or is closed, on a received
+    /// `RST_STREAM`, on a receive window overflow when local settings take
+    /// effect, or on a send capacity timeout.
     #[inline]
     pub fn is_failed(&self) -> bool {
         self.0.flags.get().contains(StreamFlags::FAILED)
@@ -447,8 +451,8 @@ impl StreamRef {
         self.0.recv.get()
     }
 
-    /// Returns `true` if the local side reset or failed the stream, only
-    /// a local reset closes the receive side with a reason.
+    /// Returns `true` if the local side reset the stream or the stream failed.
+    /// Only a local reset closes the receive side with a reason.
     pub(crate) fn is_reset_locally(&self) -> bool {
         matches!(self.0.recv.get(), HalfState::Closed(Some(_))) || self.is_failed()
     }
@@ -472,20 +476,20 @@ impl StreamRef {
 
     /// Resets the stream with the specified HTTP/2 reason.
     ///
-    /// Returns `true` if the stream state is updated and a `Reset` frame
-    /// has been sent to the peer. If the receive side of a remote stream is
-    /// still open, the in-flight publish calls are cancelled and the final
+    /// Returns `true` if a `RST_STREAM` frame is sent, or `false` if both sides
+    /// of the stream are already closed. If the receive side of a remote stream
+    /// is still open, the in-flight publish calls are cancelled and the final
     /// [`StreamError::LocalReset`] message is published.
     ///
     /// The final message is published only if the stream has a publish call
     /// in flight. A remote stream reset outside of a publish call, for example
-    /// from a spawned task, does not get the final message, the caller must
+    /// from a spawned task, does not get the final message; the caller must
     /// release its state for the stream.
     pub fn reset(&self, reason: Reason) -> bool {
         self.reset_with(reason, StreamError::LocalReset(reason))
     }
 
-    /// Resets the stream, `err` is the final message if the receive side is open.
+    /// Resets the stream; `err` is the final message if the receive side is open.
     fn reset_with(&self, reason: Reason, err: StreamError) -> bool {
         let recv_open = !self.0.recv.get().is_closed();
         if self.reset_silent(reason) {
@@ -696,7 +700,7 @@ impl StreamRef {
             HalfState::Payload => {
                 let eof = data.is_end_stream();
 
-                // Returns `Err` when the decrement cannot be completed due to overflow
+                // more data than `content-length` announced is an error
                 match self.0.content_length.get() {
                     ContentLength::Remaining(rem) => match rem.checked_sub(data.payload().len() as u64) {
                         Some(val) => {
@@ -722,9 +726,9 @@ impl StreamRef {
                     self.0.state_recv_close(None);
                 }
 
-                // padding counts toward flow control, it is not delivered, so its
-                // capacity is released immediately. it is released after the
-                // receive side is closed, a peer that ended the stream gets no
+                // padding counts toward flow control but is not delivered, so its
+                // capacity is released immediately. It is released after the
+                // receive side is closed, so a peer that ended the stream gets no
                 // stream `WINDOW_UPDATE`
                 let len = data.payload().len() as u32;
                 if size > len {
@@ -734,7 +738,7 @@ impl StreamRef {
                 if eof {
                     Ok(Some(Message::eof_data(data.into_payload(), cap, self)))
                 } else if len == 0 {
-                    // the frame carries nothing, publishing it would let the peer
+                    // the frame carries nothing; publishing it would let the peer
                     // create service calls without using receive window
                     Ok(None)
                 } else {
@@ -746,7 +750,7 @@ impl StreamRef {
         }
     }
 
-    /// Releases the connection window used by a rejected DATA frame.
+    /// Releases the connection window used by a rejected `DATA` frame.
     ///
     /// The stream is reset, so its window is not updated and the peer gets no
     /// stream `WINDOW_UPDATE` for the frame.
@@ -788,9 +792,9 @@ impl StreamRef {
 
     /// Wakes a sender taken from the connection's blocked queue.
     ///
-    /// Returns the connection send capacity claimed by the woken sender, or
-    /// `0` if it no longer waits, its send side is closed or its stream
-    /// window is exhausted.
+    /// Returns the connection send capacity claimed by the woken sender. Returns
+    /// `0` if it no longer waits, its send side is closed or its stream window
+    /// is exhausted.
     pub(crate) fn wake_from_queue(&self, budget: WindowSize) -> WindowSize {
         self.0.remove_flag(StreamFlags::QUEUED);
         let win = self.0.send_window.get().window_size();
@@ -842,7 +846,7 @@ impl StreamRef {
         }
         let orig = self.0.send_window.get();
         let window = match upd.cmp(&0) {
-            cmp::Ordering::Less => orig.dec(upd.unsigned_abs()), // We must decrease the (remote) window
+            cmp::Ordering::Less => orig.dec(upd.unsigned_abs()),
             cmp::Ordering::Greater => orig
                 .inc(upd)
                 .map_err(|()| Error::new(StreamError::WindowOverflowed, self.service()))?,
@@ -857,7 +861,7 @@ impl StreamRef {
         );
         self.0.send_window.set(window);
 
-        // SETTINGS_INITIAL_WINDOW_SIZE can grow the window, wake a waiting sender
+        // `SETTINGS_INITIAL_WINDOW_SIZE` can grow the window; wake a waiting sender
         self.wake_capacity_waiter();
         Ok(())
     }
@@ -867,7 +871,7 @@ impl StreamRef {
             return Ok(None);
         }
         let mut window = match upd.cmp(&0) {
-            cmp::Ordering::Less => self.0.recv_window.get().dec(upd.unsigned_abs()), // We must decrease the (local) window
+            cmp::Ordering::Less => self.0.recv_window.get().dec(upd.unsigned_abs()),
             cmp::Ordering::Greater => self
                 .0
                 .recv_window
@@ -891,14 +895,15 @@ impl StreamRef {
 
     /// Sends an informational (`1xx`) response for a peer-initiated stream.
     ///
-    /// The stream stays idle, informational responses may be sent any number
+    /// The stream stays idle. Informational responses may be sent any number
     /// of times before the final response is sent with
     /// [`send_response`](Self::send_response).
     ///
-    /// Fails with [`OperationError::Payload`] if the final response is already
-    /// sent, with [`OperationError::Closed`] if the send side is closed, and
-    /// with [`OperationError::HeaderListTooLarge`] if the headers exceed the
-    /// peer's `SETTINGS_MAX_HEADER_LIST_SIZE`.
+    /// Fails with the stream error if the stream is reset or failed, with
+    /// [`OperationError::Payload`] if the final response is already sent, with
+    /// [`OperationError::Closed`] if the send side is closed, and with
+    /// [`OperationError::HeaderListTooLarge`] if the headers exceed the peer's
+    /// `SETTINGS_MAX_HEADER_LIST_SIZE`.
     ///
     /// # Panics
     ///
@@ -929,17 +934,18 @@ impl StreamRef {
 
     /// Sends response headers for a peer-initiated stream.
     ///
-    /// If `eof` is `true` the headers end the stream, otherwise the stream
-    /// moves to the payload state and the body is sent with
+    /// If `eof` is `true`, the headers end the stream. Otherwise the stream
+    /// moves to the payload state, and the body is sent with
     /// [`send_payload`](Self::send_payload) or
     /// [`send_trailers`](Self::send_trailers).
     ///
-    /// Fails with [`OperationError::Payload`] if headers are already sent,
-    /// with [`OperationError::Closed`] if the send side is closed, and with
-    /// [`OperationError::HeaderListTooLarge`] if the headers exceed the
-    /// peer's `SETTINGS_MAX_HEADER_LIST_SIZE`.
+    /// Fails with the stream error if the stream is reset or failed, with
+    /// [`OperationError::Payload`] if headers are already sent, with
+    /// [`OperationError::Closed`] if the send side is closed, and with
+    /// [`OperationError::HeaderListTooLarge`] if the headers exceed the peer's
+    /// `SETTINGS_MAX_HEADER_LIST_SIZE`.
     ///
-    /// The header map can be passed by value or by reference, it is encoded
+    /// The header map can be passed by value or by reference. It is encoded
     /// without being consumed, so a borrowed map keeps its allocation.
     ///
     /// # Panics
@@ -960,11 +966,12 @@ impl StreamRef {
 
     /// Sends response headers from a shared header map.
     ///
-    /// Same as [`send_response`](Self::send_response). The connection keeps
-    /// the encoded header block of the last shared maps, sending the same
-    /// `Rc` with the same status copies the block instead of encoding the
-    /// fields again, until the HPACK table changes. Responses that repeat the
-    /// same headers can keep the map in a thread local.
+    /// Same as [`send_response`](Self::send_response). The connection caches
+    /// the encoded header blocks of recently sent shared maps. Sending the same
+    /// `Rc` with the same status again copies the cached block instead of
+    /// encoding the fields, while the HPACK dynamic table is unchanged.
+    /// Responses that repeat the same headers can keep the map in a thread
+    /// local.
     ///
     /// # Panics
     ///
@@ -1028,19 +1035,20 @@ impl StreamRef {
     /// Sends paged payload data, waiting for flow-control capacity as needed.
     ///
     /// The data is split into `DATA` frames by the available send window and
-    /// the peer's maximum frame size. If `eof` is `true` the last frame ends
-    /// the stream, empty data with `eof` sends an empty `DATA` frame with
-    /// `END_STREAM`, empty data without `eof` sends nothing. While the io
+    /// the peer's maximum frame size. If `eof` is `true`, the last frame ends
+    /// the stream. Empty data with `eof` sends an empty `DATA` frame with
+    /// `END_STREAM`; empty data without `eof` sends nothing. While the io
     /// write buffer is above its high watermark, sending pauses until the
     /// peer reads enough of it.
     ///
     /// Fails with [`OperationError::Idle`] if headers are not sent yet, with
-    /// [`OperationError::Closed`] if the send side is closed, and with
+    /// [`OperationError::Closed`] if the send side is closed, with the stream
+    /// error if the stream is reset or failed, and with
     /// [`StreamError::CapacityTimeout`] if send capacity is not available in
     /// time, see [`send_capacity`](Self::send_capacity).
     ///
     /// Dropping the future before it completes may leave part of the data
-    /// sent, the stream stays in the payload state.
+    /// sent; the stream stays in the payload state.
     ///
     /// Only one task at a time may send payload or wait for capacity on the
     /// stream, see [`StreamRef`].
@@ -1071,7 +1079,7 @@ impl StreamRef {
                     );
 
                     // pass connection capacity left after sending to queued streams,
-                    // also if no data is sent after a successful `send_capacity()`
+                    // even if no data is sent after a successful `send_capacity()`
                     let _guard = PassCapacity(&self.0.con);
 
                     // eof and empty data
@@ -1110,7 +1118,7 @@ impl StreamRef {
                                 .map_err(|_| OperationError::Disconnected)
                                 .into_error()?;
 
-                            // update send windows before closing, a closed stream passes
+                            // update send windows before closing; a closed stream passes
                             // the connection capacity left to queued streams
                             self.0.send_window.set(self.0.send_window.get().dec(size as u32));
                             self.0.con.consume_send_window(size as u32);
@@ -1146,11 +1154,11 @@ impl StreamRef {
 
     /// Sends trailers and closes the local side of the stream.
     ///
-    /// Does nothing if the stream is not in the payload state. Fails if
-    /// the trailers exceed the peer's `SETTINGS_MAX_HEADER_LIST_SIZE`,
-    /// the stream stays in the payload state.
+    /// Does nothing if the stream is not in the payload state. Fails if the
+    /// trailers exceed the peer's `SETTINGS_MAX_HEADER_LIST_SIZE`; the stream
+    /// then stays in the payload state.
     ///
-    /// The header map can be passed by value or by reference, it is encoded
+    /// The header map can be passed by value or by reference. It is encoded
     /// without being consumed, so a borrowed map keeps its allocation.
     pub fn send_trailers<H>(&self, map: H) -> Result<(), Error<OperationError>>
     where
@@ -1162,8 +1170,8 @@ impl StreamRef {
     /// Sends trailers from a shared header map and closes the local side of
     /// the stream.
     ///
-    /// Same as [`send_trailers`](Self::send_trailers), the encoded block is
-    /// reused like in [`send_response_shared`](Self::send_response_shared).
+    /// Same as [`send_trailers`](Self::send_trailers). The encoded block is
+    /// cached like in [`send_response_shared`](Self::send_response_shared).
     pub fn send_trailers_shared(&self, map: &Rc<HeaderMap>) -> Result<(), Error<OperationError>> {
         self.send_trailers_fields(Fields::Shared(map))
     }
@@ -1181,7 +1189,8 @@ impl StreamRef {
         Ok(())
     }
 
-    /// Returns the currently available stream and connection send capacity.
+    /// Returns the send capacity available now, the smaller of the stream and
+    /// connection windows.
     ///
     /// Connection capacity claimed by other streams that were woken to send
     /// is not available until they run.
@@ -1225,11 +1234,11 @@ impl StreamRef {
             return;
         }
 
-        // the capacity is claimed by streams woken while the sender waited,
-        // claims reserve capacity only until their streams run, but a stream
-        // that stopped polling `poll_send_capacity()` without
-        // `cancel_send_capacity()` keeps its claim, revoke the claims and
-        // claim the capacity for the sender
+        // the capacity is claimed by streams woken while the sender waited.
+        // A claim reserves capacity only until its stream runs, but a stream
+        // that stopped polling `poll_send_capacity()` without calling
+        // `cancel_send_capacity()` keeps its claim. Revoke the claims and
+        // claim the capacity for the sender.
         let win = cmp::min(
             self.0.send_window.get().window_size(),
             self.0.con.send_window_size(),
@@ -1264,11 +1273,14 @@ impl StreamRef {
         self.0.con.capacity_timeout(self.0.id);
     }
 
-    /// Waits until send capacity is available.
+    /// Waits until send capacity is available and returns it.
     ///
     /// Fails with [`OperationError::Closed`] if the send side is closed, and
-    /// with [`StreamError::CapacityTimeout`] and resets the stream if
-    /// capacity is not available within the configured capacity timeout.
+    /// with the stream or connection error if either failed. If capacity is
+    /// not available within the
+    /// [capacity timeout](crate::ServiceConfig::set_capacity_timeout), the
+    /// stream is reset with `CANCEL` and the wait fails with
+    /// [`StreamError::CapacityTimeout`].
     ///
     /// Only one task at a time may wait for capacity or send payload on the
     /// stream, see [`StreamRef`].
@@ -1294,8 +1306,8 @@ impl StreamRef {
         }
     }
 
-    /// Closes the send side, a closed send side does not wait for capacity
-    /// or keep connection capacity reserved for it.
+    /// Closes the send side. A closed send side does not wait for capacity or
+    /// keep connection capacity reserved.
     fn close_send(&self) {
         self.0.state_send_close(None);
         self.cancel_send_capacity();
@@ -1364,7 +1376,8 @@ impl StreamRef {
 
     /// Waits until the io write back-pressure is released.
     ///
-    /// Fails if the stream is reset or failed, or its send side is closed.
+    /// Fails if the stream is reset or failed, its send side is closed, or the
+    /// connection is closed.
     async fn write_ready(&self) -> Result<(), Error<OperationError>> {
         let mut ready = pin::pin!(self.0.con.io().write_ready());
         poll_fn(|cx| {
@@ -1384,7 +1397,7 @@ impl StreamRef {
         .await
     }
 
-    /// Checks if the stream is reset or failed.
+    /// Returns `true` if the stream or its connection has an error.
     pub(crate) fn has_error(&self) -> bool {
         self.0.check_error().is_err() || self.0.con.check_error().is_err()
     }
@@ -1418,9 +1431,9 @@ struct CapacityWaiter<'a>(&'a StreamRef);
 
 impl Drop for CapacityWaiter<'_> {
     fn drop(&mut self) {
-        // an abandoned wait passes its claim on, after a successful wait the
+        // an abandoned wait passes its claim on. After a successful wait the
         // capacity is passed on once the stream sends data, closes its send
-        // side or is dropped
+        // side or is dropped.
         self.0.cancel_send_capacity();
     }
 }
@@ -1492,7 +1505,7 @@ impl fmt::Debug for StreamState {
 }
 
 pub(super) fn parse_u64(src: &[u8]) -> Option<u64> {
-    // a value has at least one digit (RFC 9110 §8.6), more than 19 can overflow
+    // a value has at least one digit (RFC 9110 §8.6); up to 19 digits cannot overflow
     if src.is_empty() || src.len() > 19 {
         None
     } else {
@@ -1588,7 +1601,7 @@ impl StreamData {
                 Either::Right(pages) => {
                     dst.extend_from_slice(&head);
                     // a frame that ends at a page boundary must not touch the
-                    // next page, splitting a page may copy it
+                    // next page; splitting a page may copy it
                     while size > 0
                         && let Some(mut page) = pages.take()
                     {

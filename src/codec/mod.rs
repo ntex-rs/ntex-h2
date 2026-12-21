@@ -11,7 +11,7 @@ pub use self::error::EncoderError;
 use self::frame_decoder::FrameDecoder;
 use crate::{consts, frame, frame::Frame, frame::Kind, hpack};
 
-// Push promise frame kind
+// `PUSH_PROMISE` frame type
 const PUSH_PROMISE: u8 = 5;
 
 /// Stateful HTTP/2 frame encoder and decoder.
@@ -23,22 +23,23 @@ const PUSH_PROMISE: u8 = 5;
 #[derive(Clone, Debug)]
 pub struct Codec(Rc<CodecInner>);
 
-/// Partially loaded headers frame
+/// Partially loaded `HEADERS` frame.
 #[derive(Debug)]
 struct Partial {
-    /// Stream of the header block
     stream_id: frame::StreamId,
-    /// Flags of the HEADERS frame
+    /// Flags of the `HEADERS` frame.
     flags: frame::HeadersFlag,
-    /// Partial header payload
+    /// Header block fragments received so far.
     buf: BytesMut,
-    /// Number of continuations
+    /// Number of `CONTINUATION` frames.
     count: usize,
-    /// Stream-level error found before the block is complete
+    /// Stream-level error found before the block is complete.
     error: Option<frame::FrameError>,
 }
 
-/// Loads the HPACK header block, stream-level errors are returned as `Ok(Some(_))`.
+/// Decodes the HPACK header block into `frame`.
+///
+/// Stream-level errors are returned as `Ok(Some(_))`; other errors are connection errors.
 fn load_hpack(
     frame: &mut frame::Headers,
     src: &mut Bytes,
@@ -67,7 +68,7 @@ fn load_hpack(
 struct CodecInner {
     // encoder state
     encoder_hpack: RefCell<hpack::Encoder>,
-    encoder_max_frame_size: Cell<frame::FrameSize>, // Max frame size, this is specified by the peer
+    encoder_max_frame_size: Cell<frame::FrameSize>, // peer's `SETTINGS_MAX_FRAME_SIZE`
 
     // decoder state
     decoder: FrameDecoder,
@@ -75,8 +76,8 @@ struct CodecInner {
     decoder_max_headers: Cell<usize>,
     decoder_max_header_list_size: Cell<usize>,
     decoder_max_header_continuations: Cell<usize>,
-    partial: RefCell<Option<Partial>>, // Partially loaded headers frame
-    first_frame: Cell<bool>,           // No frame has been decoded yet
+    partial: RefCell<Option<Partial>>, // partially loaded `HEADERS` frame
+    first_frame: Cell<bool>,           // no frame has been decoded yet
 }
 
 impl Default for Codec {
@@ -105,14 +106,12 @@ impl Default for Codec {
 impl Codec {
     /// Updates the max received frame size.
     ///
-    /// The change takes effect the next time a frame is decoded. In other
-    /// words, if a frame is currently in process of being decoded with a frame
-    /// size greater than `val` but less than the max frame size in effect
-    /// before calling this function, then the frame will be allowed.
+    /// The new limit applies from the next frame header; a frame whose
+    /// header is already decoded is accepted under the previous limit.
     ///
     /// # Panics
     ///
-    /// Panics if size is greater than `16_777_215`.
+    /// Panics unless `val` is between `16_384` and `16_777_215`.
     #[inline]
     pub fn set_recv_frame_size(&self, val: usize) {
         assert!(
@@ -126,9 +125,10 @@ impl Codec {
         self.0.decoder.max_frame_length() as u32
     }
 
-    /// Sets the maximum decoded header-list size.
+    /// Sets the maximum decoded header list size.
     ///
-    /// The default is 48 KiB.
+    /// It also limits the encoded size of a header block split into
+    /// `CONTINUATION` frames. The default is 48 KiB.
     pub fn set_recv_header_list_size(&self, val: usize) {
         self.0.decoder_max_header_list_size.set(val);
     }
@@ -140,9 +140,9 @@ impl Codec {
         self.0.decoder_max_headers.set(val);
     }
 
-    /// Sets the maximum continuation frames for one header block.
+    /// Sets the maximum number of `CONTINUATION` frames for one header block.
     ///
-    /// Zero rejects any continuation frame, `usize::MAX` removes the count
+    /// Zero rejects any `CONTINUATION` frame; `usize::MAX` removes the count
     /// limit. The block size is still limited by the maximum header list size.
     ///
     /// The default is 5.
@@ -154,7 +154,7 @@ impl Codec {
     ///
     /// # Panics
     ///
-    /// Panics unless size is between `16_384` and `16_777_215`.
+    /// Panics unless `val` is between `16_384` and `16_777_215`.
     pub fn set_send_frame_size(&self, val: usize) {
         assert!(
             (frame::DEFAULT_MAX_FRAME_SIZE as usize..=frame::MAX_MAX_FRAME_SIZE as usize).contains(&val),
@@ -165,7 +165,7 @@ impl Codec {
 
     /// Sets the peer's HPACK header table size.
     ///
-    /// The encoder table is capped at 4096 bytes, larger peer values are ignored.
+    /// The encoder table is capped at 4096 bytes; larger peer values are reduced to it.
     pub fn set_send_header_table_size(&self, val: usize) {
         self.0
             .encoder_hpack
@@ -180,8 +180,8 @@ impl Codec {
 
     /// Releases HPACK tables, buffers and partial header blocks.
     ///
-    /// Must be called only after the connection has stopped, the codec
-    /// loses the HPACK state shared with the peer.
+    /// Must be called only after the connection has stopped, because the
+    /// codec loses the HPACK state shared with the peer.
     pub(crate) fn release(&self) {
         self.0.encoder_hpack.borrow_mut().release();
         self.0.decoder_hpack.borrow_mut().release();
@@ -197,7 +197,7 @@ impl Codec {
         [enc_size, enc_cap, dec_size, dec_cap]
     }
 
-    /// Encodes a HEADERS frame from borrowed header fields.
+    /// Encodes a `HEADERS` frame from borrowed header fields.
     pub(crate) fn encode_headers_ref(
         &self,
         id: frame::StreamId,
@@ -223,9 +223,7 @@ impl Decoder for Codec {
     type Error = frame::FrameError;
 
     #[allow(clippy::too_many_lines)]
-    /// Decodes a frame.
-    ///
-    /// This method is intentionally de-generified and outlined because it is very large.
+    /// Decodes the next frame, skipping frames of unknown type.
     fn decode(&self, src: &mut BytesMut) -> Result<Option<Frame>, frame::FrameError> {
         let inner = &*self.0;
         loop {
@@ -233,17 +231,16 @@ impl Decoder for Codec {
                 return Ok(None);
             };
 
-            // check push promise, we do not support push
+            // push is never enabled, so `PUSH_PROMISE` is a connection error (RFC 9113 §6.6)
             if bytes[3] == PUSH_PROMISE {
                 return Err(frame::FrameError::UnexpectedPushPromise);
             }
 
-            // Parse the head
             let head = frame::Head::parse(&bytes);
             let kind = head.kind();
 
             // The peer's first frame is part of its connection preface and must be
-            // SETTINGS (RFC 9113 §3.4). The connection checks known frames, unknown
+            // `SETTINGS` (RFC 9113 §3.4). The connection checks known frames; unknown
             // ones are skipped below, so they are rejected here.
             if inner.first_frame.get() {
                 inner.first_frame.set(false);
@@ -282,24 +279,23 @@ impl Decoder for Codec {
                     bytes.advance_to(frame::HEADER_LEN);
 
                     frame::Data::load(head, bytes)
-                        // TODO: Should this always be connection level? Probably not...
+                        // a zero stream ID or invalid padding is a connection
+                        // error (RFC 9113 §6.1)
                         .inspect_err(|e| {
                             proto_err!(conn: "failed to load DATA frame; err={:?}", e);
                         })?
                         .into()
                 }
                 Kind::Headers => {
-                    // Drop the frame header
                     bytes.advance_to(frame::HEADER_LEN);
 
-                    // Parse the header frame w/o parsing the payload
+                    // the header block is decoded separately, once it is complete
                     let (mut frame, self_dependency) = frame::Headers::load_head(head, &mut bytes)
                         .inspect_err(|e| {
                             proto_err!(conn: "failed to load frame; err={:?}", e);
                         })?;
 
-                    // A stream cannot depend on itself. An endpoint MUST treat this
-                    // as a stream error (Section 5.4.2) of type `PROTOCOL_ERROR`.
+                    // a self-dependency is a stream error (RFC 7540 §5.3.1)
                     let error = if self_dependency {
                         proto_err!(stream: "invalid HEADERS dependency ID");
                         Some(frame::FrameError::InvalidDependencyId)
@@ -308,8 +304,8 @@ impl Decoder for Codec {
                     };
 
                     if frame.is_end_headers() {
-                        // The block is decoded even if the frame is invalid,
-                        // the hpack state is connection level
+                        // the block is decoded even for an invalid frame, because
+                        // HPACK state is shared by the connection (RFC 9113 §4.3)
                         let error = error.or(load_hpack(&mut frame, &mut bytes, inner)?);
                         if let Some(error) = error {
                             frame::InvalidFrame::new(
@@ -324,7 +320,7 @@ impl Decoder for Codec {
                         }
                     } else {
                         log::trace!("loaded partial header block");
-                        // Defer returning the frame
+                        // wait for `CONTINUATION` frames
                         let (stream_id, flags) = frame.into_head();
                         *inner.partial.borrow_mut() = Some(Partial {
                             stream_id,
@@ -356,7 +352,6 @@ impl Decoder for Codec {
                 }
                 Kind::Priority => {
                     if head.stream_id() == 0 {
-                        // Invalid stream identifier
                         proto_err!(conn: "invalid stream ID 0");
                         return Err(frame::FrameError::InvalidStreamId);
                     }
@@ -367,9 +362,8 @@ impl Decoder for Codec {
                             e @ (frame::FrameError::InvalidDependencyId
                             | frame::FrameError::InvalidPayloadLength),
                         ) => {
-                            // A stream cannot depend on itself, a length other than 5
-                            // octets is a stream error of type `FRAME_SIZE_ERROR`
-                            // (RFC 9113 §6.3).
+                            // a self-dependency or a length other than 5 octets is a
+                            // stream error (RFC 7540 §5.3.1, RFC 9113 §6.3)
                             let id = head.stream_id();
                             proto_err!(stream: "invalid PRIORITY frame; stream={:?}; err={:?}", id, e);
                             frame::InvalidFrame::new(kind, id, e, false).into()
@@ -386,7 +380,7 @@ impl Decoder for Codec {
                         frame::FrameError::Continuation(frame::FrameContinuationError::Unexpected)
                     })?;
 
-                    // The stream identifiers must match
+                    // the stream IDs must match (RFC 9113 §6.10)
                     if partial.stream_id != head.stream_id() {
                         proto_err!(conn: "CONTINUATION frame stream ID does not match previous frame stream ID");
                         return Err(frame::FrameError::Continuation(
@@ -394,7 +388,7 @@ impl Decoder for Codec {
                         ));
                     }
 
-                    // Empty frames are counted too, they do not grow the block
+                    // empty frames are counted too; they do not grow the block
                     partial.count += 1;
                     if partial.count > inner.decoder_max_header_continuations.get() {
                         proto_err!(conn: "received excessive amount of CONTINUATION frames");
@@ -403,7 +397,7 @@ impl Decoder for Codec {
                         ));
                     }
 
-                    // Accumulate the header block, it is decoded once complete
+                    // the header block is decoded once it is complete
                     let fragment = &bytes[frame::HEADER_LEN..];
                     if partial.buf.len() + fragment.len() > inner.decoder_max_header_list_size.get() {
                         proto_err!(conn: "CONTINUATION frame header block size over limit");
@@ -413,6 +407,7 @@ impl Decoder for Codec {
                     }
                     partial.buf.extend_from_slice(fragment);
 
+                    // `END_HEADERS`
                     if (head.flag() & 0x4) == 0x4 {
                         let mut buf = partial.buf.take();
                         let mut frame = frame::Headers::from_head(partial.stream_id, partial.flags);
@@ -430,7 +425,7 @@ impl Decoder for Codec {
                     }
                 }
                 Kind::Unknown => {
-                    // Unknown frames are ignored
+                    // unknown frames are ignored (RFC 9113 §4.1)
                     continue;
                 }
             };
@@ -445,15 +440,13 @@ impl Encoder for Codec {
     type Error = error::EncoderError;
 
     fn encode(&self, item: Frame, buf: &mut BytePages) -> Result<(), error::EncoderError> {
-        // Ensure that we have enough capacity to accept the write.
         // log::debug!(frame = ?item, "send");
 
         let inner = &*self.0;
 
         match item {
             Frame::Data(v) => {
-                // Ensure that the payload is not greater than the max frame,
-                // the pad length octet is part of the payload.
+                // the pad length octet counts toward the frame size
                 let len = v.payload().len() + usize::from(v.is_padded());
                 if len > inner.encoder_max_frame_size.get() as usize {
                     return Err(error::EncoderError::MaxSizeExceeded);
@@ -468,7 +461,7 @@ impl Encoder for Codec {
                 v.encode(buf);
             }
             Frame::GoAway(mut v) => {
-                // debug data is diagnostic only, truncate it so the frame fits
+                // debug data is diagnostic only; truncate it so the frame fits
                 // and the peer still gets the error code (RFC 9113 §6.8)
                 let max = inner.encoder_max_frame_size.get() as usize - 8;
                 if v.data().len() > max {

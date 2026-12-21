@@ -2,7 +2,7 @@ use ntex_bytes::BufMut;
 
 use crate::frame::{Frame, FrameError, Head, Kind, Reason, StreamId};
 
-/// A `RST_STREAM` frame, terminates a stream (RFC 9113 §6.4).
+/// A `RST_STREAM` frame that terminates a stream (RFC 9113 §6.4).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Reset {
     stream_id: StreamId,
@@ -26,7 +26,7 @@ impl Reset {
     }
 
     #[must_use]
-    /// Returns the reset stream id.
+    /// Returns the reset stream ID.
     pub fn stream_id(&self) -> StreamId {
         self.stream_id
     }
@@ -38,6 +38,9 @@ impl Reset {
     }
 
     /// Parses a `RST_STREAM` frame payload.
+    ///
+    /// Fails with [`FrameError::InvalidPayloadLength`] if the payload is not 4 bytes. The
+    /// stream ID is not checked.
     pub fn load(head: Head, payload: &[u8]) -> Result<Reset, FrameError> {
         if payload.len() != 4 {
             return Err(FrameError::InvalidPayloadLength);

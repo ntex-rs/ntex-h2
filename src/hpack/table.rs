@@ -4,36 +4,45 @@ use ntex_http::{Method, header};
 
 use super::{Header, header::HeaderRef};
 
-/// HPACK encoder table
+/// Encoder dynamic table with a Robin Hood hash index of header names.
+///
+/// Positions in `indices`, `Slot::next` and `ValueIndex` are relative to the insertion
+/// counter: position `p` is slot `p.wrapping_add(inserted)`, so inserting a slot at the
+/// front does not invalidate them.
 #[derive(Debug)]
 pub(super) struct Table {
     mask: usize,
+    // Each name references its newest slot
     indices: Vec<Option<Pos>>,
+    // Newest entry first
     slots: VecDeque<Slot>,
+    // Built on demand for long same-name chains
     values: Option<Box<ValueIndex>>,
+    // Insertion counter, wraps around
     inserted: usize,
-    // Size is in bytes
+    // Sum of the entry sizes (RFC 7541 §4.1)
     size: usize,
     max_size: usize,
     // Changed by every insertion and resize
     version: usize,
 }
 
+/// How to encode a header, as chosen by `Table::index`.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Index {
-    // The header is already fully indexed
+    // The name and value match the entry at this HPACK index
     Indexed(usize),
 
-    // The name is indexed, but not the value
+    // Only the name matches the entry at this HPACK index; the header is not inserted
     Name(usize),
 
-    // The full header has been inserted into the table.
+    // The header was inserted at this slot; its name is encoded as a literal
     Inserted(usize),
 
-    // Only the value has been inserted (hpack table idx, slots idx)
+    // The header was inserted; its name is encoded by index (HPACK name index, slot index)
     InsertedValue(usize, usize),
 
-    // The header is not indexed by this table
+    // The name is encoded as a literal and the header is not inserted
     NotIndexed,
 }
 
@@ -41,6 +50,7 @@ pub(super) enum Index {
 struct Slot {
     hash: HashValue,
     header: Header,
+    // Next older entry with the same name
     next: Option<usize>,
 }
 
@@ -113,8 +123,12 @@ impl ValueIndex {
     }
 }
 
+/// Bound of the name hash values.
 const MAX_SIZE: usize = 1 << 16;
+/// HPACK index of the newest dynamic table entry, after the 61 static entries
+/// (RFC 7541 §2.3.3).
 const DYN_OFFSET: usize = 62;
+/// Number of same-name values compared one by one before the `ValueIndex` is used.
 const VALUE_INDEX_THRESHOLD: usize = 8;
 
 macro_rules! probe_loop {
@@ -132,6 +146,8 @@ macro_rules! probe_loop {
 }
 
 impl Table {
+    /// Creates a table of `max_size` bytes whose index holds at least `capacity` entries
+    /// before it grows.
     pub(super) fn new(max_size: usize, capacity: usize) -> Table {
         if capacity == 0 {
             Table {
@@ -168,12 +184,13 @@ impl Table {
         self.max_size
     }
 
-    /// Returns the table version, encoded indices stay valid while it is unchanged.
+    /// Returns the table version. Encoded indices stay valid while it is unchanged.
     pub(super) fn version(&self) -> usize {
         self.version
     }
 
-    /// Returns the table index of an indexed header, `None` for `NotIndexed`.
+    /// Returns the HPACK index of an entry with the header's name, or `None` for
+    /// `NotIndexed`.
     pub(super) fn resolve_idx(index: Index) -> Option<usize> {
         match index {
             Index::Indexed(idx) | Index::Name(idx) => Some(idx),
@@ -183,31 +200,27 @@ impl Table {
         }
     }
 
-    /// Index the header in the HPACK table.
+    /// Looks up the header, inserts it if worthwhile and returns how to encode it.
     pub(super) fn index(&mut self, header: HeaderRef<'_>) -> Index {
-        // Check the static table
         let statik = index_static(header);
 
         // Don't index certain headers. This logic is borrowed from nghttp2.
         if header.skip_value_index() {
-            // Right now, if this is true, the header name is always in the
-            // static table. At some point in the future, this might not be true
-            // and this logic will need to be updated.
+            // All these names are in the static table
             debug_assert!(statik.is_some(), "skip_value_index requires a static name");
             return Index::new(statik);
         }
 
-        // If the header is already indexed by the static table, return that
         if let Some((n, true)) = statik {
             return Index::Indexed(n);
         }
 
-        // The size is only needed when the header is inserted, large headers are
-        // rejected there
+        // Large headers are rejected on insertion, where their size is computed
         self.index_dynamic(header, statik)
     }
 
-    /// Returns whether the header is too large to be inserted into the table.
+    /// Returns whether an entry of `len` bytes is larger than 3/4 of the maximum table
+    /// size and is not worth inserting.
     #[inline]
     fn is_large(&self, len: usize) -> bool {
         len * 4 > self.max_size * 3
@@ -222,9 +235,8 @@ impl Table {
         }
 
         if self.indices.is_empty() {
-            // If `indices` is not empty, then it is impossible for all
-            // `indices` entries to be `Some`. So, we only need to check for the
-            // empty case.
+            // A non-empty `indices` always has a free position, so the probe loop
+            // below ends
             return Index::new(statik);
         }
 
@@ -234,17 +246,15 @@ impl Table {
         let mut probe = desired_pos;
         let mut dist = 0;
 
-        // Start at the ideal position, checking all slots
         probe_loop!(probe < self.indices.len(), {
             if let Some(pos) = self.indices[probe] {
-                // The slot is already occupied, but check if it has a lower
-                // displacement.
                 let their_dist = probe_distance(self.mask, pos.hash, probe);
 
                 let slot_idx = pos.index.wrapping_add(self.inserted);
 
                 if their_dist < dist {
-                    // Index robinhood
+                    // Robin Hood: an entry closer to its ideal position means the name is
+                    // not in the table, so take this position
                     return self.index_vacant(header, hash, dist, probe, statik);
                 } else if pos.hash == hash && self.slots[slot_idx].header.name() == header.name() {
                     // Matching name, check values
@@ -266,7 +276,7 @@ impl Table {
     /// Eviction removes the oldest entries, so a link to an evicted slot ends
     /// the chain.
     ///
-    /// `statik` is the static name index, a static full match never gets here.
+    /// `statik` is the static name index. A static full match never gets here.
     fn index_occupied(
         &mut self,
         header: HeaderRef<'_>,
@@ -292,10 +302,10 @@ impl Table {
                 break;
             }
 
-            // Keep the head hit cheap. Build the secondary index only when an
-            // actual same-name search would otherwise examine a ninth value.
-            // A changing Date alone would allocate an index on every active
-            // connection. Search older dates normally until another field builds it.
+            // Keep the head hit cheap. Build the secondary index only when a same-name
+            // search would otherwise compare a ninth value. A changing `date` alone
+            // would allocate an index on every active connection, so older dates are
+            // searched one by one until another field builds it.
             if (depth == VALUE_INDEX_THRESHOLD || (depth == 1 && self.values.is_some()))
                 && let HeaderRef::Field { name, value } = header
                 && (self.values.is_some() || *name != header::DATE)
@@ -341,6 +351,8 @@ impl Table {
         Index::InsertedValue(name_idx, 0)
     }
 
+    /// Inserts a header with a new name at position `probe`, `dist` positions from its
+    /// ideal one, unless the header is sensitive or too large.
     fn index_vacant(
         &mut self,
         header: HeaderRef<'_>,
@@ -363,6 +375,7 @@ impl Table {
         debug_assert!(dist == 0 || self.indices[probe.wrapping_sub(1) & self.mask].is_some());
 
         if self.update_size(len) {
+            // Eviction may have freed positions before `probe`
             while dist != 0 {
                 let back = probe.wrapping_sub(1) & self.mask;
 
@@ -417,7 +430,7 @@ impl Table {
         self.inserted = self.inserted.wrapping_add(1);
         self.version = self.version.wrapping_add(1);
 
-        // compact the entry, it does not retain a larger source buffer
+        // Compact the entry so it does not retain a larger source buffer
         self.slots.push_front(Slot {
             hash,
             header: header.detach(),
@@ -428,6 +441,7 @@ impl Table {
         }
     }
 
+    /// Sets the maximum table size and evicts the entries that no longer fit.
     pub(super) fn resize(&mut self, size: usize) {
         if size < self.max_size {
             self.values = None;
@@ -445,11 +459,14 @@ impl Table {
         }
     }
 
+    /// Adds an entry of `len` bytes to the size and returns whether entries were evicted.
     fn update_size(&mut self, len: usize) -> bool {
         self.size += len;
         self.converge()
     }
 
+    /// Evicts the oldest entries until the table fits and returns whether any were
+    /// evicted.
     fn converge(&mut self) -> bool {
         let mut ret = false;
 
@@ -461,13 +478,13 @@ impl Table {
         ret
     }
 
+    /// Removes the oldest entry.
     fn evict(&mut self) {
         let pos_idx = (self.slots.len() - 1).wrapping_sub(self.inserted);
 
         debug_assert!(!self.slots.is_empty());
         debug_assert!(Self::assert_valid_state("one"));
 
-        // Remove the header
         let slot = self.slots.pop_back().unwrap();
         if let Some(values) = &mut self.values {
             values.remove(&slot, pos_idx);
@@ -475,7 +492,6 @@ impl Table {
         let mut probe = desired_pos(self.mask, slot.hash);
         let mut dist = 0;
 
-        // Update the size
         self.size -= slot.header.len();
 
         // `indices` references only the newest entry of each name. The evicted
@@ -510,8 +526,7 @@ impl Table {
         debug_assert!(Self::assert_valid_state("two"));
     }
 
-    // Shifts all indices that were displaced by the header that has just been
-    // removed.
+    /// Shifts back the positions displaced by the entry just removed from `probe`.
     fn remove_phase_two(&mut self, probe: usize) {
         let mut last_probe = probe;
         let mut probe = probe + 1;
@@ -533,6 +548,7 @@ impl Table {
         debug_assert!(Self::assert_valid_state("two"));
     }
 
+    /// Grows the index if it is full.
     fn reserve_one(&mut self) {
         let len = self.slots.len();
 
@@ -555,7 +571,7 @@ impl Table {
 
         debug_assert!(Self::assert_valid_state("top"));
 
-        // find first ideally placed element -- start of cluster
+        // Find the first ideally placed position, the start of a cluster
         let mut first_ideal = 0;
 
         for (i, pos) in self.indices.iter().enumerate() {
@@ -567,8 +583,8 @@ impl Table {
             }
         }
 
-        // visit the entries in an order where we can simply reinsert them
-        // into self.indices without any bucket stealing.
+        // Visit the entries in an order that reinserts them into `indices` without
+        // displacing any
         let old_indices = mem::replace(&mut self.indices, vec![None; new_raw_cap]);
         self.mask = new_raw_cap.wrapping_sub(1);
 
@@ -590,7 +606,6 @@ impl Table {
 
             probe_loop!(probe < self.indices.len(), {
                 if self.indices[probe].is_none() {
-                    // empty bucket, insert here
                     self.indices[probe] = Some(pos);
                     return;
                 }
@@ -747,14 +762,17 @@ fn probe_distance(mask: usize, hash: HashValue, current: usize) -> usize {
     current.wrapping_sub(desired_pos(mask, hash)) & mask
 }
 
+/// Hashes the header name. Values are not hashed, so entries with the same name share
+/// a chain.
 fn hash_header(header: HeaderRef<'_>) -> HashValue {
     const MASK: u64 = (MAX_SIZE as u64) - 1;
 
     HashValue((foldhash::fast::FixedState::default().hash_one(header.name()) & MASK) as usize)
 }
 
-/// Checks the static table for the header. If found, returns the index and a
-/// boolean representing if the value matched as well.
+/// Looks up the header in the static table (RFC 7541 Appendix A).
+///
+/// Returns the index of the name and whether the value matches too.
 fn index_static(header: HeaderRef<'_>) -> Option<(usize, bool)> {
     match header {
         HeaderRef::Field { name, value } => match *name {
@@ -996,5 +1014,71 @@ mod tests {
             };
             assert!(!range.contains(&ptr), "{:?}", slot.header);
         }
+    }
+
+    /// STATEMENT: A table created with a capacity holds that many entries without growing
+    /// its index.
+    ///
+    /// HOW:
+    /// - Create `Table::new(4096, 16)` and check that `capacity()` is at least 16.
+    /// - Index 16 fields with distinct names, checking each is `Index::Inserted` and that the
+    ///   `indices` length is unchanged.
+    /// - Index them again and check each is `Index::Indexed` at its dynamic position.
+    #[test]
+    fn preallocated_capacity_is_not_grown() {
+        let names: Vec<_> = (0..16)
+            .map(|i| HeaderName::from_bytes(format!("x-{i}").as_bytes()).unwrap())
+            .collect();
+        let value = HeaderValue::from_static("v");
+        let field = |i: usize| HeaderRef::Field {
+            name: &names[i],
+            value: &value,
+        };
+
+        let mut table = Table::new(4096, 16);
+        assert!(table.capacity() >= 16, "{}", table.capacity());
+        let raw = table.indices.len();
+
+        for i in 0..16 {
+            assert!(matches!(table.index(field(i)), Index::Inserted(0)));
+        }
+        assert_eq!(table.indices.len(), raw);
+        for i in 0..16 {
+            assert!(matches!(table.index(field(i)), Index::Indexed(n) if n == DYN_OFFSET + 15 - i));
+        }
+    }
+
+    /// STATEMENT: A sensitive field that does not fit an empty table is not inserted and does
+    /// not allocate the index, but still uses its static name.
+    ///
+    /// HOW:
+    /// - Create `Table::new(64, 0)` and index sensitive `proxy-authorization` and `x-secret`
+    ///   fields of at least 64 bytes.
+    /// - Check `Index::Name(49)` and `Index::NotIndexed`, and that `indices` and `slots` stay
+    ///   empty.
+    #[test]
+    fn large_sensitive_field_does_not_allocate_index() {
+        let mut value = HeaderValue::from_static("Basic dXNlcjpwYXNzd29yZA==");
+        value.set_sensitive(true);
+        let proxy = header::PROXY_AUTHORIZATION;
+        let secret = HeaderName::from_static("x-secret");
+        let mut table = Table::new(64, 0);
+
+        assert!(matches!(
+            table.index(HeaderRef::Field {
+                name: &proxy,
+                value: &value
+            }),
+            Index::Name(49)
+        ));
+        assert!(matches!(
+            table.index(HeaderRef::Field {
+                name: &secret,
+                value: &value
+            }),
+            Index::NotIndexed
+        ));
+        assert!(table.indices.is_empty(), "{:?}", table.indices);
+        assert!(table.slots.is_empty(), "{:?}", table.slots);
     }
 }

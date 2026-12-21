@@ -20,7 +20,9 @@ type Fut = BoxFuture<'static, Result<IoBoxed, Error<ConnectError>>>;
 type Connector = Box<dyn Fn() -> Fut>;
 
 #[derive(Clone)]
-/// Connections pool for HTTP/2 clients.
+/// Pool of HTTP/2 client connections.
+///
+/// Connections are opened on demand, one at a time. Clones share the pool.
 pub struct Client {
     inner: Rc<Inner>,
     waiters: Rc<RefCell<Waiters>>,
@@ -49,9 +51,9 @@ impl Drop for Waiter<'_> {
         let rx = self.rx.take().unwrap();
         match rx.poll_recv(&mut Context::from_waker(Waker::noop())) {
             Poll::Pending => {
-                // Mark the queued sender cancelled, notify skips it. Prune once
-                // cancelled waiters are as many as live ones, so a cancellation
-                // does not scan the queue each time.
+                // Dropping the receiver cancels the queued sender; `notify` skips it.
+                // Prune once cancelled waiters are as many as live ones, so a
+                // cancellation does not scan the queue each time.
                 drop(rx);
                 let mut waiters = self.waiters.borrow_mut();
                 waiters.cancelled += 1;
@@ -66,7 +68,7 @@ impl Drop for Waiter<'_> {
     }
 }
 
-/// Notify one active waiter
+/// Notifies one waiter that is still waiting.
 fn notify(waiters: &mut Waiters) {
     #[cfg(feature = "trace")]
     log::debug!("Notify waiter, total {:?}", waiters.queue.len());
@@ -79,7 +81,9 @@ fn notify(waiters: &mut Waiters) {
 
 impl Client {
     #[inline]
-    /// Creates a client-pool builder for a remote address.
+    /// Creates a pool builder for a remote address.
+    ///
+    /// See [`ClientBuilder::new`].
     pub fn builder<A, U>(addr: U) -> ClientBuilder<A, DefaultConnector<A>>
     where
         A: Address + Clone,
@@ -88,10 +92,10 @@ impl Client {
         ClientBuilder::new(addr)
     }
 
-    /// Sends a request using an available connection.
+    /// Sends a request using a pool connection.
     ///
-    /// Waits for a connection that can open a stream, see
-    /// [`SimpleClient::send`] for the arguments.
+    /// Gets a connection with [`client`](Self::client), then sends the request with
+    /// [`SimpleClient::send`], which describes the arguments.
     // `async fn` would store the arguments twice, as captures and as locals
     #[allow(clippy::manual_async_fn)]
     pub fn send(
@@ -112,10 +116,18 @@ impl Client {
 
     /// Returns a connection that can open a stream.
     ///
-    /// Waits for an existing connection, or opens a new one within the
-    /// connection limit. Connections with a peer stream limit of zero are skipped.
-    /// The pool uses [`SimpleClient::on_capacity`] of its
-    /// connections, replacing the callback stops waking the pool's waiters.
+    /// While the pool has fewer than [`minconn`](ClientBuilder::minconn) connections, opens
+    /// new connections one after another until it has them. Then returns the first ready
+    /// connection that uses at most half of its stream limit, or else a random ready
+    /// connection. If no connection is ready, opens a new one within the
+    /// [`connection_limit`](ClientBuilder::connection_limit), or waits for capacity. Only
+    /// one connection is opened at a time; other callers wait for it.
+    ///
+    /// Fails if the connection attempt made by this call fails, with
+    /// [`ClientError::Connect`] or [`ClientError::HandshakeTimeout`].
+    ///
+    /// The pool sets [`SimpleClient::on_capacity`] on its connections. Replacing the
+    /// callback stops waking the pool's waiters.
     ///
     /// Dropping this future removes its queued waiter and passes any unused
     /// capacity notification to another waiter. An in-progress connection
@@ -137,13 +149,11 @@ impl Client {
         }
     }
 
-    /// Opens a connection or waits for capacity, returns `true` if it waited.
+    /// Opens a connection or waits for capacity; returns `true` if it waited.
     async fn connect(&self, num: usize) -> Result<bool, Error<ClientError>> {
         let cfg = &self.inner.config;
 
-        // can create new connection
         if cfg.can_connect(num) {
-            // create new connection
             cfg.connecting.set(true);
 
             self.create_connection().await?;
@@ -199,12 +209,11 @@ impl Client {
 
         let num = connections.len();
         if cfg.minconn > 0 && num < cfg.minconn {
-            // create new connection
             return (None, num);
         }
 
-        // first search for connections with less than 50% capacity usage,
-        // counting the ready ones for a random pick otherwise
+        // prefer the first connection that uses at most half of its stream limit,
+        // otherwise pick a random ready one
         let mut available = 0;
         for item in connections.iter().filter(|item| item.is_ready()) {
             let cap = item.max_streams().unwrap_or(cfg.max_streams) >> 1;
@@ -237,7 +246,6 @@ impl Client {
         ntex_util::spawn(async move {
             let res = match timeout_checked(inner.config.conn_timeout, (*inner.connector)()).await {
                 Ok(Ok(io)) => {
-                    // construct client
                     let client = SimpleClient::with_params(
                         io,
                         cfg,
@@ -247,7 +255,8 @@ impl Client {
                         InflightStorage::default(),
                         inner.config.pool.clone(),
                     );
-                    // a stream is released, the limit is changed or the connection failed
+                    // called when a stream is released, the peer changes its stream limit,
+                    // or the connection starts disconnecting, fails or closes
                     let waiters2 = waiters.clone();
                     client.on_capacity(move || {
                         notify(&mut waiters2.borrow_mut());
@@ -280,11 +289,13 @@ impl Client {
     }
 
     #[inline]
-    /// Returns whether a request can be started without waiting.
+    /// Returns whether a request can get a connection without waiting for capacity.
     ///
-    /// Readiness depends on connection limits and available stream capacity.
-    /// Closed, disconnecting and expired connections do not count toward the
-    /// limit, [`client`](Self::client) replaces them.
+    /// The pool is ready if a connection can open a stream, or a new connection can be
+    /// opened: no connection attempt is in progress and the
+    /// [`connection_limit`](ClientBuilder::connection_limit) is not reached. Closed,
+    /// disconnecting and expired connections do not count toward the limit;
+    /// [`client`](Self::client) removes them.
     pub fn is_ready(&self) -> bool {
         self.has_capacity(None)
     }
@@ -314,17 +325,17 @@ impl Client {
     }
 
     #[inline]
-    /// Waits until the pool can start another request.
+    /// Waits until the pool is [ready](Self::is_ready).
     ///
-    /// See [`is_ready`](Self::is_ready).
-    /// Dropping this future removes its queued waiter and passes any unused
-    /// capacity notification to another waiter.
+    /// Does not reserve capacity; another request can take it first. Dropping this future
+    /// removes its queued waiter and passes any unused capacity notification to another
+    /// waiter.
     pub async fn ready(&self) {
         while !self.is_ready() {
             let _ = self.wait_for_capacity().await;
-            // the pool may still be unready if another request took the capacity,
-            // keep waiting without waking the next waiter, so that unready
-            // waiters do not wake each other in a loop
+            // the pool may still be unready if another request took the capacity.
+            // Keep waiting without waking the next waiter, so that unready
+            // waiters do not wake each other in a loop.
             if self.is_ready() {
                 // waiting for readiness does not take the capacity, pass it on
                 notify(&mut self.waiters.borrow_mut());
@@ -356,10 +367,9 @@ impl Client {
     }
 }
 
-/// Builder for an HTTP/2 clients pool.
+/// Builder for a [`Client`] pool.
 ///
-/// The `ClientBuilder` type uses a builder-like combinator pattern for service
-/// construction that finishes by calling [`ClientBuilder::build`].
+/// Created by [`Client::builder`]; [`build`](Self::build) creates the pool.
 pub struct ClientBuilder<A, S> {
     connect: Connect<A>,
     connector: S,
@@ -386,7 +396,7 @@ struct InnerConfig {
 }
 
 impl InnerConfig {
-    /// Returns whether a new connection can be opened while `num` connections are in use.
+    /// Returns whether a new connection can be opened while the pool has `num` connections.
     fn can_connect(&self, num: usize) -> bool {
         !self.connecting.get() && (num < self.maxconn || (self.minconn > 0 && num < self.minconn))
     }
@@ -403,6 +413,8 @@ where
     A: Address + Clone,
 {
     /// Creates a builder using the default transport connector.
+    ///
+    /// The address host is the `:authority` of requests.
     pub fn new<U>(addr: U) -> Self
     where
         Connect<A>: From<U>,
@@ -442,20 +454,19 @@ where
     #[must_use]
     /// Sets whether requests use the `https` `:scheme`.
     ///
-    /// Default is `false`, requests use the `http` `:scheme`.
+    /// The default is `false`: requests use the `http` `:scheme`.
     pub fn secure(mut self, secure: bool) -> Self {
         self.inner.secure = secure;
         self
     }
 
     #[must_use]
-    /// Sets the assumed stream limit for connections whose peer did not
-    /// send `MAX_CONCURRENT_STREAMS`.
+    /// Sets the stream limit assumed for connections whose peer sets no
+    /// `MAX_CONCURRENT_STREAMS` limit.
     ///
-    /// The pool prefers connections that use less than half of their
-    /// stream limit, the peer's `MAX_CONCURRENT_STREAMS` setting is used
-    /// when it is known. The limit on concurrent streams is always the
-    /// peer's setting.
+    /// The pool prefers connections that use at most half of their stream limit. It uses
+    /// the peer's `MAX_CONCURRENT_STREAMS` when the peer sets one. The value is used only for
+    /// connection selection; it does not limit the streams of a connection.
     ///
     /// The default is 100.
     pub fn max_streams(mut self, limit: u32) -> Self {
@@ -464,9 +475,13 @@ where
     }
 
     #[must_use]
-    /// Do not return error for frames for unknown streams.
+    /// Handles frames for unknown streams as frames for closed streams.
     ///
-    /// This includes pending resets, data, window update and reset frames.
+    /// By default, `HEADERS`, `DATA`, `WINDOW_UPDATE` and `RST_STREAM` frames for idle
+    /// streams are connection errors (RFC 9113 §5.1). With this option they do not fail the
+    /// connection: `RST_STREAM` is ignored and the other frames get `RST_STREAM` with
+    /// `STREAM_CLOSED`. Locally reset streams are not remembered, so late frames for them
+    /// are handled the same way.
     pub fn skip_unknown_streams(mut self) -> Self {
         self.inner.skip_unknown_streams = true;
         self
@@ -479,7 +494,7 @@ where
     /// is disconnected gracefully, regardless of its activity. The lifetime is
     /// checked when the pool selects a connection for a request.
     ///
-    /// Default lifetime period is not set.
+    /// By default connections have no lifetime limit.
     pub fn lifetime<U: Into<Seconds>>(mut self, dur: U) -> Self {
         let dur = dur.into();
         self.inner.conn_lifetime = dur;
@@ -488,13 +503,14 @@ where
     }
 
     #[must_use]
-    /// Sets the timeout for establishing a connection, including the
-    /// transport connect and TLS handshake.
+    /// Sets the timeout for opening a connection.
     ///
-    /// The pool does not use
+    /// Covers the transport connector, including a TLS handshake it performs. On expiry the
+    /// request that opened the connection fails with [`ClientError::HandshakeTimeout`]. The
+    /// pool does not use
     /// [`ServiceConfig::set_handshake_timeout`](crate::ServiceConfig::set_handshake_timeout).
     ///
-    /// The default is 1 second.
+    /// A zero duration disables the timeout. The default is 1 second.
     pub fn connect_timeout<U: Into<Millis>>(mut self, timeout: U) -> Self {
         self.inner.conn_timeout = timeout.into();
         self
@@ -504,6 +520,8 @@ where
     /// Sets the timeout for gracefully closing a connection that is
     /// disconnecting, for example after receiving `GOAWAY`.
     ///
+    /// The connection is closed when the timeout expires, see
+    /// [`ClientDisconnect::disconnect_timeout`](super::ClientDisconnect::disconnect_timeout).
     /// The default is 15 seconds.
     pub fn disconnect_timeout<U: Into<Millis>>(mut self, timeout: U) -> Self {
         self.inner.disconnect_timeout = timeout.into();
@@ -511,7 +529,12 @@ where
     }
 
     #[must_use]
-    /// Sets the minimum concurrent connections.
+    /// Sets the number of connections the pool keeps for requests.
+    ///
+    /// While the pool has fewer connections, requests open new connections, one at a time,
+    /// until the pool has `num` of them. Connections are opened only for requests, not in
+    /// advance. A larger value than
+    /// [`connection_limit`](Self::connection_limit) raises the limit to it.
     ///
     /// The default is one connection.
     pub fn minconn(mut self, num: usize) -> Self {
@@ -531,6 +554,9 @@ where
     }
 
     /// Replaces the underlying transport connector.
+    ///
+    /// The connector must return a transport ready for the HTTP/2 connection preface, for
+    /// example a TLS stream that negotiated `h2` with ALPN.
     pub fn connector<U>(self, f: impl IntoService<U, SharedCfg, Connect<A>>) -> ClientBuilder<A, U>
     where
         U: Service<SharedCfg, Connect<A>, Error = Error<ConnectError>> + 'static,
@@ -551,7 +577,10 @@ where
     S: Service<SharedCfg, Connect<A>, Error = Error<ConnectError>> + 'static,
     IoBoxed: From<S::Res>,
 {
-    /// Builds the connection pool with shared service configuration.
+    /// Builds the pool with the shared configuration.
+    ///
+    /// Connections read their [`ServiceConfig`](crate::ServiceConfig) from `cfg`. No
+    /// connection is opened until the first request.
     pub fn build(self, cfg: impl Into<SharedCfg>) -> Client {
         let cfg = cfg.into();
         let tag = cfg.tag();

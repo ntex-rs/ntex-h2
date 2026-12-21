@@ -14,10 +14,10 @@ use crate::{connection::Connection, dispatcher::Dispatcher};
 
 use super::stream::{HandleService, InflightStorage, RecvStream, SendStream};
 
-/// Client for HTTP/2 connection.
+/// Client for one HTTP/2 connection.
 ///
 /// Clones share the connection. Dropping the last clone starts a graceful
-/// disconnect, the connection is closed after the open streams complete.
+/// disconnect: the connection closes after its open streams complete.
 #[derive(Clone)]
 pub struct SimpleClient(Rc<ClientRef>);
 
@@ -33,10 +33,10 @@ struct ClientRef {
 impl SimpleClient {
     /// Creates a client over an established HTTP/2 transport.
     ///
-    /// The transport must be ready for the HTTP/2 connection preface. The
-    /// [`ServiceConfig`] is taken from the transport's shared configuration,
-    /// `authority` is sent as the `:authority` pseudo-header of requests, if
-    /// `secure` is `true` requests use the `https` `:scheme`, `http` otherwise.
+    /// The transport must be ready for the HTTP/2 connection preface; the client sends the
+    /// preface and its `SETTINGS` at once. The [`ServiceConfig`] is taken from the
+    /// transport's shared configuration. `authority` is the `:authority` of requests. If
+    /// `secure` is `true`, requests use the `https` `:scheme`, otherwise `http`.
     pub fn new<T>(io: T, secure: bool, authority: ByteString) -> Self
     where
         IoBoxed: From<T>,
@@ -95,19 +95,19 @@ impl SimpleClient {
     }
 
     #[inline]
-    /// Returns the generated client identifier.
+    /// Returns the client identifier, a random string generated on creation.
     pub fn id(&self) -> &ByteString {
         &self.0.id
     }
 
     #[inline]
-    /// Returns the connection's shared configuration tag.
+    /// Returns the tag of the transport's shared configuration.
     pub fn tag(&self) -> &'static str {
         self.0.con.tag()
     }
 
     #[inline]
-    /// Returns the connection's service name.
+    /// Returns the service name of the connection's [`ServiceConfig`].
     pub fn service(&self) -> &'static str {
         self.0.con.service()
     }
@@ -122,9 +122,14 @@ impl SimpleClient {
     /// Opens a stream and sends request headers to the peer.
     ///
     /// Waits until the peer's concurrent stream limit allows a new stream.
-    /// `path` is the `:path` pseudo-header including the query. If `eof` is
-    /// `true` the headers end the request, otherwise the body is sent with the
-    /// returned [`SendStream`].
+    /// `path` is the `:path` pseudo-header including the query. For `CONNECT`,
+    /// `:path` and `:scheme` are omitted (RFC 9113 §8.5). If `eof` is `true`, the
+    /// headers end the request; otherwise the body is sent with the returned
+    /// [`SendStream`].
+    ///
+    /// Fails if the connection is failed, closing or disconnecting, or received `GOAWAY`,
+    /// and with [`OperationError::HeaderListTooLarge`] if the headers exceed the peer's
+    /// `SETTINGS_MAX_HEADER_LIST_SIZE`.
     pub fn send(
         &self,
         method: Method,
@@ -145,10 +150,9 @@ impl SimpleClient {
     ///
     /// The reserved stream is counted by [`active_streams`](Self::active_streams)
     /// until the reservation is dropped or the request's stream is closed.
-    /// Returns `None` if the peer's concurrent stream limit is reached, or the
-    /// connection is failed, closing or disconnecting.
+    /// Returns `None` if the connection is not [ready](Self::is_ready).
     ///
-    /// Graceful disconnect waits for outstanding reservations, a reserved
+    /// Graceful disconnect waits for outstanding reservations; a reserved
     /// stream can be opened after [`close`](Self::close) is called. A
     /// reservation does not hold a stream if the peer lowers its limit, see
     /// [`StreamReservation::send`].
@@ -163,9 +167,9 @@ impl SimpleClient {
     #[inline]
     /// Returns whether the connection can open another stream.
     ///
-    /// Readiness depends on the active stream count and the peer's concurrency
-    /// setting. A failed, closing or disconnecting connection is not ready, like
-    /// for [`reserve`](Self::reserve) and [`ready`](Self::ready).
+    /// The connection is ready if the [active streams](Self::active_streams) are below the
+    /// peer's concurrent stream limit, and the connection is not failed, closing or
+    /// disconnecting and has not received `GOAWAY`.
     pub fn is_ready(&self) -> bool {
         self.0.con.is_ready()
     }
@@ -173,22 +177,25 @@ impl SimpleClient {
     #[inline]
     /// Waits until the connection can open another stream.
     ///
-    /// The stream is not reserved, another request can take it first, use
+    /// The stream is not reserved; another request can take it first. Use
     /// [`reserve`](Self::reserve) to keep it. Fails if the connection is
-    /// failed, closing or disconnecting.
+    /// failed, closing or disconnecting, or received `GOAWAY`.
     pub async fn ready(&self) -> Result<(), Error<OperationError>> {
         self.0.con.ready().await
     }
 
     #[inline]
-    /// Starts graceful connection shutdown.
+    /// Starts a graceful disconnect.
+    ///
+    /// New requests are refused. The connection closes after its open streams and
+    /// reservations complete. The client does not send `GOAWAY`.
     pub fn close(&self) {
         log::debug!("Closing client");
         self.0.con.disconnect_when_ready();
     }
 
     #[inline]
-    /// Closes the connection immediately.
+    /// Closes the connection without waiting for open streams.
     ///
     /// New requests, and requests waiting for a stream, fail at once with
     /// [`OperationError::Disconnected`]. Open streams fail once the connection
@@ -198,10 +205,10 @@ impl SimpleClient {
     }
 
     #[inline]
-    /// Starts graceful shutdown and returns a completion future.
+    /// Starts a graceful disconnect and returns a future that waits for it.
     ///
-    /// Dropping the returned [`ClientDisconnect`] before completion force-closes
-    /// the connection.
+    /// Dropping the returned [`ClientDisconnect`] before completion closes the connection
+    /// without waiting for open streams.
     pub fn disconnect(&self) -> ClientDisconnect {
         ClientDisconnect::new(self.clone())
     }
@@ -213,13 +220,15 @@ impl SimpleClient {
     }
 
     #[inline]
-    /// Returns whether graceful shutdown is in progress.
+    /// Returns whether a graceful disconnect is in progress.
+    ///
+    /// Also `true` after the peer sent `GOAWAY`.
     pub fn is_disconnecting(&self) -> bool {
         self.0.con.is_disconnecting()
     }
 
     #[inline]
-    /// Returns a notification future for connection closure.
+    /// Returns a future that completes when the connection is closed.
     pub fn on_disconnect(&self) -> Waiter<'static> {
         self.0.con.io().on_disconnect()
     }
@@ -232,13 +241,13 @@ impl SimpleClient {
 
     /// Returns the peer's maximum concurrent stream count.
     ///
-    /// Until the peer's settings are received the limit is assumed to be 100,
-    /// `None` means the peer has no limit.
+    /// Until the peer's first `SETTINGS` frame is received, the limit is assumed to be 100.
+    /// `None` means the peer sets no limit.
     pub fn max_streams(&self) -> Option<u32> {
         self.0.con.max_streams()
     }
 
-    /// Returns the number of active client-initiated streams.
+    /// Returns the number of active client-initiated streams, including reservations.
     ///
     /// A stream is active from [`send`](Self::send) until both of its sides
     /// are closed or it is reset.
@@ -248,13 +257,13 @@ impl SimpleClient {
 
     /// Sets a callback that is called when the connection's stream capacity changes.
     ///
-    /// The callback is called when a client-initiated stream is released,
-    /// when the peer changes its maximum concurrent stream count, and when
-    /// the connection starts disconnecting, fails or is closed. It runs inside
-    /// the connection's dispatcher or the call that closes the connection, so
-    /// it should only schedule work, for example wake a task.
-    /// Setting a new callback replaces the previous one. The callback must
-    /// not hold the client, it would keep the connection alive.
+    /// The callback is called when a client-initiated stream or reservation is released,
+    /// when the peer changes its maximum concurrent stream count, and when the connection
+    /// starts disconnecting, fails or is closed. It runs inside the connection's dispatcher
+    /// or inside the call that triggers the change, such as dropping a stream or
+    /// [`close`](Self::close), so it should only schedule work, for example wake a task.
+    /// Setting a new callback replaces the previous one. The callback must not hold the
+    /// client; it would keep the connection alive.
     pub fn on_capacity<F>(&self, f: F)
     where
         F: Fn() + 'static,
@@ -286,7 +295,7 @@ impl Drop for SimpleClient {
 /// Reserved stream of an HTTP/2 client connection.
 ///
 /// Created by [`SimpleClient::reserve`]. Dropping the reservation without
-/// sending a request releases the stream.
+/// sending a request releases the stream. The reservation keeps the client alive.
 pub struct StreamReservation(Option<SimpleClient>);
 
 impl StreamReservation {
@@ -296,6 +305,10 @@ impl StreamReservation {
     /// peer lowered its concurrent stream limit and the open streams reach it.
     /// The request is not sent and can be retried with
     /// [`SimpleClient::send`], which waits for a free stream.
+    ///
+    /// Also fails if the connection is failed or closing, or received `GOAWAY`, or the
+    /// headers exceed the peer's `SETTINGS_MAX_HEADER_LIST_SIZE`. The reservation is
+    /// released on failure.
     pub fn send(
         mut self,
         method: Method,
@@ -341,7 +354,12 @@ impl fmt::Debug for SimpleClient {
     }
 }
 
-/// Future that completes when a client connection disconnects.
+/// Future that waits for a graceful disconnect of a client connection.
+///
+/// Created by [`SimpleClient::disconnect`]. Resolves to `Err` once the connection is
+/// closed, with the error that closed it; a clean close reports
+/// [`OperationError::Disconnected`]. Dropping the future closes the connection without
+/// waiting for open streams.
 #[derive(Debug)]
 pub struct ClientDisconnect {
     client: SimpleClient,
@@ -362,7 +380,10 @@ impl ClientDisconnect {
     }
 
     #[must_use]
-    /// Sets the maximum time to wait for graceful disconnection.
+    /// Sets the maximum time to wait for the graceful disconnect.
+    ///
+    /// When it expires, the connection is closed without waiting for open streams and the
+    /// future fails with [`OperationError::Disconnected`].
     pub fn disconnect_timeout<T>(mut self, timeout: T) -> Self
     where
         Millis: From<T>,
@@ -401,7 +422,7 @@ impl Future for ClientDisconnect {
 }
 
 pin_project_lite::pin_project! {
-    /// Send request future, registers the opened stream.
+    /// Send request future that registers the opened stream.
     struct SendFut<'a, F> {
         #[pin]
         fut: F,

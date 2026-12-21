@@ -8,10 +8,10 @@ use crate::stream::StreamRef;
 /// HTTP/2 connection-level protocol error.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConnectionError {
-    /// The connection is closing with the specified reason.
+    /// The connection is closed with a `GOAWAY` frame, sent or received, with this reason.
     #[error("Go away: {0}")]
     GoAway(Reason),
-    /// A frame referenced an unknown stream.
+    /// A frame referenced an idle stream or stream 0.
     #[error("Unknown stream id in {0} frame")]
     UnknownStream(&'static str),
     /// Frame encoding failed.
@@ -23,46 +23,47 @@ pub enum ConnectionError {
     /// A frame was received for a closed stream.
     #[error("{0:?} is closed, {1}")]
     StreamClosed(StreamId, &'static str),
-    /// An invalid stream identifier was provided
+    /// A `HEADERS` frame used an invalid stream identifier, such as a closed or reused one.
     #[error("An invalid stream identifier was provided: {0}")]
     InvalidStreamId(&'static str),
-    /// A SETTINGS acknowledgment was not expected.
+    /// A `SETTINGS` acknowledgment was received when none was expected.
     #[error("Unexpected setting ack received")]
     UnexpectedSettingsAck,
-    /// The first frame from the peer is not SETTINGS.
+    /// The first frame from the peer is not `SETTINGS`.
     #[error("First frame is not SETTINGS")]
     MissingSettings,
     /// A server sent `SETTINGS_ENABLE_PUSH` set to 1.
     #[error("Server sent SETTINGS_ENABLE_PUSH set to 1")]
     UnexpectedEnablePush,
-    /// A `WINDOW_UPDATE` increment was zero.
+    /// A connection `WINDOW_UPDATE` increment was zero.
     #[error("Window update value is zero")]
     ZeroWindowUpdateValue,
-    /// A flow-control window overflowed.
+    /// A connection `WINDOW_UPDATE`, or a change of `SETTINGS_INITIAL_WINDOW_SIZE`,
+    /// overflowed a flow-control window.
     #[error("Window value is overflowed")]
     WindowValueOverflow,
     /// The peer sent more data than the connection receive window allows.
     #[error("Connection receive window is exceeded")]
     RecvWindowExceeded,
-    /// The peer exceeded the rapid-reset limit.
+    /// Too many of the peer's streams were reset (rapid reset).
     #[error("Stream rapid reset count achieved")]
     StreamResetsLimit,
-    /// Keep-alive ping timed out.
+    /// The peer did not acknowledge a keep-alive `PING` in time.
     #[error("Keep-alive timeout")]
     KeepaliveTimeout,
     /// The peer did not acknowledge the local settings in time.
     #[error("Settings acknowledgment timeout")]
     SettingsTimeout,
-    /// Frame reading timed out.
+    /// A frame was not received completely in time.
     #[error("Read timeout")]
     ReadTimeout,
-    /// Frame write timed out.
+    /// The write buffer was not sent in time.
     #[error("Write timeout")]
     WriteTimeout,
 }
 
 impl ConnectionError {
-    /// Converts this error into a `GOAWAY` frame for connection shutdown.
+    /// Returns the `GOAWAY` frame that reports this error to the peer.
     pub fn to_goaway(&self) -> GoAway {
         match self {
             ConnectionError::GoAway(reason) => GoAway::new(*reason),
@@ -157,13 +158,14 @@ impl StreamErrorInner {
 /// HTTP/2 stream-level protocol error.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StreamError {
-    /// A frame or operation is invalid for an idle stream.
+    /// A frame was received that is invalid for an idle stream, such as `DATA` before
+    /// the headers.
     #[error("Stream in idle state: {0}")]
     Idle(&'static str),
-    /// The stream is closed.
+    /// A frame was received after the peer closed its side of the stream.
     #[error("Stream is closed")]
     Closed,
-    /// The stream flow-control window overflowed.
+    /// A stream flow-control window overflowed.
     #[error("Window value is overflowed")]
     WindowOverflowed,
     /// The peer sent more data than the stream receive window allows.
@@ -175,29 +177,34 @@ pub enum StreamError {
     /// Trailers were received without `END_STREAM`.
     #[error("Trailers headers without end of stream flags")]
     TrailersWithoutEos,
-    /// The content-length header is invalid.
+    /// The `content-length` header is invalid, or repeated with different values.
     #[error("Invalid content length")]
     InvalidContentLength,
-    /// Payload size does not match the content-length header.
+    /// The payload size does not match the `content-length` header.
     #[error("Payload length does not match content-length header")]
     WrongPayloadLength,
-    /// A HEAD response contained payload bytes.
+    /// A response without content, to `HEAD` or with `204` or `304` status, has payload
+    /// bytes.
     #[error("Non-empty payload for HEAD response")]
     NonEmptyPayload,
-    /// Waiting for send capacity timed out.
+    /// Waiting for send capacity timed out, see
+    /// [`ServiceConfig::set_capacity_timeout`](crate::ServiceConfig::set_capacity_timeout).
     #[error("Capacity availability timeout")]
     CapacityTimeout,
     /// The stream was reset by the peer with the specified reason.
     #[error("Stream has been reset with {0}")]
     Reset(Reason),
     /// The stream was reset by the local side with the specified reason.
+    ///
+    /// Delivered as the final message of a stream reset with
+    /// [`StreamRef::reset`](crate::StreamRef::reset).
     #[error("Stream has been reset from local side with {0}")]
     LocalReset(Reason),
     /// The peer sent an invalid frame for the stream, such as a malformed
     /// or too large header block.
     #[error("Invalid frame: {0}")]
     InvalidFrame(frame::FrameError),
-    /// A required request pseudo-header is missing.
+    /// A required pseudo-header is missing from a request or response.
     #[error("Missing pseudo header {0:?}")]
     MissingPseudo(&'static str),
     /// A pseudo-header is not valid in a request, a response or trailers.
@@ -264,46 +271,48 @@ pub enum OperationError {
     #[error("{0}")]
     Connection(#[from] ConnectionError),
 
-    /// The operation requires sent headers, the stream is idle.
+    /// The headers are not sent yet; the operation needs the payload state.
     #[error("Cannot process operation for idle stream")]
     Idle,
 
-    /// Headers are already sent, the stream is in the payload state.
+    /// The headers are already sent; the stream is in the payload state.
     #[error("Cannot process operation for stream in payload state")]
     Payload,
 
     /// The local send side is closed.
     ///
-    /// Contains the reset reason if the stream was closed by a reset.
+    /// Contains the reason if the peer closed the stream with `RST_STREAM` or `GOAWAY`.
     #[error("Stream is closed {0:?}")]
     Closed(Option<Reason>),
 
-    /// Stream has been reset from the peer
+    /// The peer reset the stream, or its `GOAWAY` frame excluded the stream.
     #[error("Stream has been reset from the peer with {0}")]
     RemoteReset(Reason),
 
-    /// Stream has been reset from local side
+    /// The local side reset the stream.
+    ///
+    /// Also returned with `REFUSED_STREAM` when a reserved stream cannot be opened because
+    /// the peer lowered its concurrent stream limit.
     #[error("Stream has been reset from local side with {0}")]
     LocalReset(Reason),
 
-    /// The stream ID space is overflowed
+    /// The stream ID space is exhausted.
     ///
-    /// Returned for a reservation opened after the connection used its last
-    /// stream ID. A new connection is needed.
+    /// Returned for a reservation opened after the connection used its last stream ID. A new
+    /// connection is needed.
     #[error("The stream ID space is overflowed")]
     OverflowedStreamId,
 
-    /// Header list exceeds the peer's `SETTINGS_MAX_HEADER_LIST_SIZE`
+    /// The header list exceeds the peer's `SETTINGS_MAX_HEADER_LIST_SIZE`.
     #[error("Header list size {size} exceeds the peer's limit {max}")]
     HeaderListTooLarge {
-        /// Header list size
+        /// Header list size, in octets.
         size: usize,
-        /// Peer's limit
+        /// The peer's limit, in octets.
         max: usize,
     },
 
-    /// The connection is disconnecting gracefully and does not accept new
-    /// streams.
+    /// The connection is closing gracefully and does not accept new streams.
     #[error("Connection is disconnecting")]
     Disconnecting,
 

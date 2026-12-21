@@ -2,17 +2,15 @@ use ntex_bytes::{BytePages, Bytes};
 
 use crate::frame::{Frame, FrameError, Head, Kind, StreamId, util};
 
-/// Data frame
+/// A `DATA` frame (RFC 9113 §6.1).
 ///
-/// Data frames convey arbitrary, variable-length sequences of octets associated
-/// with a stream. One or more DATA frames are used, for instance, to carry HTTP
-/// request or response payloads.
+/// Carries a chunk of a stream's payload, such as an HTTP request or response body.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Data {
     stream_id: StreamId,
     payload: Bytes,
     flags: DataFlags,
-    /// Frame payload length, including padding
+    /// Whole frame payload length, including the pad length field and padding
     flow_len: u32,
 }
 
@@ -24,11 +22,11 @@ const PADDED: u8 = 0x8;
 const ALL: u8 = END_STREAM | PADDED;
 
 impl Data {
-    /// Creates a new DATA frame.
+    /// Creates a `DATA` frame without flags.
     ///
     /// # Panics
     ///
-    /// Panics if stream id is zero
+    /// Panics if `stream_id` is zero.
     pub fn new(stream_id: StreamId, payload: Bytes) -> Self {
         assert!(!stream_id.is_zero());
 
@@ -40,38 +38,34 @@ impl Data {
         }
     }
 
-    /// Returns the stream identifier that this frame is associated with.
-    ///
-    /// This cannot be a zero stream identifier.
+    /// Returns the stream ID, never zero.
     pub fn stream_id(&self) -> StreamId {
         self.stream_id
     }
 
-    /// Gets the value of the `END_STREAM` flag for this frame.
+    /// Returns `true` if the `END_STREAM` flag is set.
     ///
-    /// If true, this frame is the last that the endpoint will send for the
-    /// identified stream.
-    ///
-    /// Setting this flag causes the stream to enter one of the "half-closed"
-    /// states or the "closed" state (Section 5.1).
+    /// The flag marks the sender's last frame on the stream, which closes its sending side
+    /// (RFC 9113 §5.1).
     pub fn is_end_stream(&self) -> bool {
         self.flags.is_end_stream()
     }
 
-    /// Sets the value for the `END_STREAM` flag on this frame.
+    /// Sets the `END_STREAM` flag.
     pub fn set_end_stream(&mut self) {
         self.flags.set_end_stream();
     }
 
-    /// Returns whether the `PADDED` flag is set on this frame.
+    /// Returns `true` if the `PADDED` flag is set.
     pub fn is_padded(&self) -> bool {
         self.flags.is_padded()
     }
 
-    /// Sets the value for the `PADDED` flag on this frame.
+    /// Sets the `PADDED` flag.
     ///
-    /// The frame is encoded with a pad length field and no padding, the
-    /// padding of a received frame is not preserved.
+    /// The frame is encoded with a zero pad length field and no padding; the padding of a
+    /// received frame is not preserved. The pad length field adds 1 to the flow-controlled
+    /// length.
     pub fn set_padded(&mut self) {
         if !self.flags.is_padded() {
             self.flags.set_padded();
@@ -79,34 +73,25 @@ impl Data {
         }
     }
 
-    /// Returns a reference to this frame's payload.
-    ///
-    /// This does **not** include any padding that might have been originally
-    /// included.
+    /// Returns the payload, without padding.
     pub fn payload(&self) -> &Bytes {
         &self.payload
     }
 
-    /// Returns a mutable reference to this frame's payload.
+    /// Returns a mutable reference to the payload, without padding.
     ///
-    /// This does **not** include any padding that might have been originally
-    /// included.
+    /// Changing the payload does not update the flow-controlled length.
     pub fn payload_mut(&mut self) -> &mut Bytes {
         &mut self.payload
     }
 
-    /// Returns the flow-controlled length of this frame.
-    ///
-    /// This is the length of the entire frame payload, including the pad
-    /// length field and any padding that was originally included.
+    /// Returns the flow-controlled length: the whole frame payload, including the pad length
+    /// field and padding (RFC 9113 §6.1).
     pub fn flow_controlled_len(&self) -> u32 {
         self.flow_len
     }
 
-    /// Consumes `self` and returns the frame's payload.
-    ///
-    /// This does **not** include any padding that might have been originally
-    /// included.
+    /// Consumes the frame and returns the payload, without padding.
     pub fn into_payload(self) -> Bytes {
         self.payload
     }
@@ -118,7 +103,7 @@ impl Data {
     pub(crate) fn load(head: Head, mut payload: Bytes) -> Result<Self, FrameError> {
         let flags = DataFlags::load(head.flag());
 
-        // The stream identifier must not be zero
+        // DATA on stream 0 is a connection error (RFC 9113 §6.1)
         if head.stream_id().is_zero() {
             return Err(FrameError::InvalidStreamId);
         }
@@ -136,7 +121,7 @@ impl Data {
         })
     }
 
-    /// Encode the data frame into the `dst` buffer.
+    /// Encodes the frame, including the frame header.
     pub(crate) fn encode(self, dst: &mut BytePages) {
         if self.flags.is_padded() {
             let head = self.head().to_bytes(self.payload.len() + 1);

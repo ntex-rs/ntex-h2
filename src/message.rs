@@ -6,7 +6,7 @@ use crate::error::{OperationError, StreamError};
 use crate::frame::{PseudoHeaders, StreamId};
 use crate::stream::{Capacity, StreamRef};
 
-/// Message delivered by an HTTP/2 connection dispatcher.
+/// Stream event delivered to the publish service.
 #[derive(Debug)]
 pub struct Message {
     /// Stream associated with this message.
@@ -15,10 +15,12 @@ pub struct Message {
     pub kind: MessageKind,
 }
 
-/// HTTP/2 stream message.
+/// Kind of a stream event.
 #[derive(Debug)]
 pub enum MessageKind {
-    /// Initial request or response headers.
+    /// Request or response headers.
+    ///
+    /// A client stream can receive informational (`1xx`) responses before the final response.
     Headers {
         /// HTTP/2 pseudo-headers.
         pseudo: PseudoHeaders,
@@ -29,20 +31,20 @@ pub enum MessageKind {
     },
     /// Payload bytes and their receive-window capacity, never empty.
     Data(Bytes, Capacity),
-    /// End-of-stream data, trailers, or error.
+    /// The stream ended with data, trailers or an error. This is the final event.
     Eof(StreamEof),
-    /// Connection-level failure affecting the stream.
+    /// The connection closed or failed before the stream ended. This is the final event.
     Disconnect(Error<OperationError>),
 }
 
 /// Final event for an HTTP/2 stream.
 #[derive(Debug)]
 pub enum StreamEof {
-    /// Final payload bytes and their receive-window capacity.
+    /// Final payload bytes, possibly empty, and their receive-window capacity.
     Data(Bytes, Capacity),
     /// Trailing headers.
     Trailers(HeaderMap),
-    /// Stream-level error.
+    /// Stream-level error, including a reset by either side.
     Error(Error<StreamError>),
 }
 

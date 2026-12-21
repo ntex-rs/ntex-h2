@@ -30,13 +30,19 @@ bitflags::bitflags! {
     #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub(crate) struct ConnectionFlags: u16 {
         const SERVER                  = 0b0000_0001;
+        /// The peer acknowledged the local `SETTINGS`.
         const SETTINGS_PROCESSED      = 0b0000_0010;
+        /// Frames for unknown streams are connection errors.
         const UNKNOWN_STREAMS         = 0b0000_0100;
+        /// Graceful shutdown; new streams are refused and the connection
+        /// closes after the last stream.
         const DISCONNECT_WHEN_READY   = 0b0000_1000;
         const SECURE                  = 0b0001_0000;
         const SETTINGS_TIMEOUT        = 0b0010_0000;
         const KA_TIMER                = 0b0100_0000;
+        /// No keep-alive `PING` awaits its acknowledgment.
         const RECV_PONG               = 0b1000_0000;
+        /// The peer's first `SETTINGS` frame is received.
         const REMOTE_SETTINGS         = 0b0001_0000_0000;
     }
 }
@@ -48,7 +54,7 @@ pub(crate) struct ConnectionState {
     recv_window: Cell<Window>,
     // received but not yet consumed data
     recv_size: Cell<u32>,
-    // raw id, above `StreamId::MAX` once the last local stream id is used
+    // raw id, above `StreamId::MAX` once the last local stream ID is used
     next_stream_id: Cell<u32>,
     streams: RefCell<HashMap<StreamId, StreamRef>>,
     // most streams open since the connection was last idle
@@ -57,7 +63,7 @@ pub(crate) struct ConnectionState {
     blocked: RefCell<VecDeque<StreamId>>,
     // connection send capacity promised to woken streams that have not run yet
     claimed: Cell<WindowSize>,
-    // number of received connection WINDOW_UPDATE frames
+    // received connection `WINDOW_UPDATE` frames, a wrapping capacity timer epoch
     send_window_updates: Cell<u32>,
     active_remote_streams: Cell<u32>,
     active_local_streams: Cell<u32>,
@@ -67,6 +73,7 @@ pub(crate) struct ConnectionState {
     // capacity change notification
     on_capacity: Cell<Option<Rc<dyn Fn()>>>,
 
+    // resets counted toward the reset limit, and peer streams they are compared to
     rst_count: Cell<u32>,
     streams_count: Cell<u32>,
     // consecutive empty DATA frames that do not end the stream
@@ -76,28 +83,27 @@ pub(crate) struct ConnectionState {
     ping_payload: Cell<[u8; 8]>,
     // shared timer registration of settings and keep-alive deadlines
     timer_id: Cell<u64>,
+    // last stream opened by the peer
     last_id: Cell<StreamId>,
-    // last stream id of the sent graceful GOAWAY, later GOAWAY frames
+    // last stream ID of the sent graceful `GOAWAY`; later `GOAWAY` frames
     // must not increase it (RFC 9113 §6.8)
     go_away_last_id: Cell<Option<StreamId>>,
 
-    // Local config
     local_config: Cfg<ServiceConfig>,
-    // Maximum number of locally initiated streams
+    // peer's `SETTINGS_MAX_CONCURRENT_STREAMS`, limits locally initiated streams
     local_max_concurrent_streams: Cell<Option<u32>>,
-    // Initial window size of remote initiated streams
+    // peer's `SETTINGS_INITIAL_WINDOW_SIZE`, the initial send window of new streams
     remote_window_sz: Cell<i32>,
-    // Max frame size
+    // peer's `SETTINGS_MAX_FRAME_SIZE`
     remote_frame_size: Cell<u32>,
-    // Peer's max header list size
+    // peer's `SETTINGS_MAX_HEADER_LIST_SIZE`, `u32::MAX` if not set
     remote_max_header_list_size: Cell<u32>,
-    // Locally reset streams
+    // recently reset streams, their late frames are ignored
     local_pending_reset: Pending,
-    // protocol level error
+    // connection failure, returned by later operations
     error: Cell<Option<Error<OperationError>>>,
-    // reason of the received GOAWAY frame
+    // reason of the received `GOAWAY` frame
     go_away: Cell<Option<frame::Reason>>,
-    // connection state flags
     flags: Cell<ConnectionFlags>,
 
     pool: pool::Pool<()>,
@@ -118,7 +124,7 @@ impl Connection {
             let _ = io.encode_bytes(consts::PREFACE);
         }
 
-        // send setting to the peer
+        // send settings to the peer
         let settings = config.settings;
         log::debug!("{}: Sending local settings {settings:?}", io.tag());
         io.encode(settings.into(), &codec).unwrap();
@@ -126,7 +132,7 @@ impl Connection {
         let mut recv_window = Window::new(frame::DEFAULT_INITIAL_WINDOW_SIZE);
         let send_window = Window::new(frame::DEFAULT_INITIAL_WINDOW_SIZE);
 
-        // open the configured connection window at once, the threshold only
+        // open the configured connection window at once; the threshold only
         // batches the updates for consumed data
         if let Some(val) = recv_window.update(0, config.connection_window_sz, 0) {
             log::debug!("{}: Sending connection window update to {val:?}", io.tag());
@@ -191,8 +197,8 @@ impl Connection {
         });
         let con = Connection(state);
 
-        // keep-alive pings and the local settings acknowledgment deadline
-        // run on the shared per-thread timer
+        // keep-alive pings and the settings acknowledgment deadline run on
+        // the shared per-thread timer
         con.set_flags(ConnectionFlags::RECV_PONG);
         con.0.timer_id.set(timer::register_connection(
             Rc::downgrade(&con.0),
@@ -215,8 +221,10 @@ impl Connection {
         &self.0.codec
     }
 
-    /// Releases codec state and reset history after the protocol dispatcher
-    /// has stopped, handles that outlive the connection keep only small state.
+    /// Releases the timer registration, codec state and reset history once the
+    /// dispatcher has stopped.
+    ///
+    /// Handles that outlive the connection then keep only small state.
     pub(crate) fn release(&self) {
         timer::unregister_connection(self.0.timer_id.replace(0));
         self.0.codec.release();
@@ -235,7 +243,7 @@ impl Connection {
         self.0.flags.get()
     }
 
-    /// Closes the connection, new streams are refused at once.
+    /// Closes the connection; new streams and slot waiters fail at once.
     pub(crate) fn close(&self) {
         self.0.io.close();
         // waiters fail now instead of when the io stops
@@ -284,7 +292,7 @@ impl Connection {
         let _ = self.0.io.encode(item.into(), &self.0.codec);
     }
 
-    /// Encodes a HEADERS frame without taking ownership of the header fields.
+    /// Encodes a `HEADERS` frame without taking ownership of the header fields.
     pub(crate) fn encode_headers_ref(
         &self,
         id: frame::StreamId,
@@ -340,12 +348,12 @@ impl Connection {
         }
     }
 
-    /// Consume connection level send capacity (window)
+    /// Consumes connection send window.
     pub(crate) fn consume_send_window(&self, cap: u32) {
         self.0.send_window.set(self.0.send_window.get().dec(cap));
     }
 
-    /// data received, decrease receive window size
+    /// Decreases the connection receive window by received `DATA`.
     pub(crate) fn data_received(&self, size: u32) {
         self.0.data_received(size);
     }
@@ -452,7 +460,7 @@ impl Connection {
 
     /// Waits until a local stream can be opened, without opening it.
     pub(crate) async fn ready(&self) -> Result<(), Error<OperationError>> {
-        // a wake is meant for a waiter that takes the free slot, pass it on
+        // the wake was meant for a waiter that takes the free slot, pass it on
         if self.wait_ready().await? && self.can_create_new_stream() {
             self.0.wake_waiters(1);
         }
@@ -491,15 +499,18 @@ impl Connection {
         }
     }
 
-    /// Starts graceful shutdown, new streams are refused and the connection
-    /// closes after all streams are closed.
+    /// Starts graceful shutdown.
+    ///
+    /// New streams are refused, and the connection closes once all streams
+    /// and reservations are released.
     pub(crate) fn disconnect_when_ready(&self) {
         self.0.readiness.borrow_mut().clear();
 
-        // the client learns which of its streams are processed (RFC 9113 §6.8),
-        // a failed connection has sent GOAWAY already. client does not send
-        // GOAWAY, push is not supported and the server would close the
-        // connection before reserved streams are opened
+        // A server tells the client which of its streams are processed
+        // (RFC 9113 §6.8). A failed connection has sent `GOAWAY` already.
+        // A client sends no `GOAWAY`: without push the server opens no
+        // streams, and the server could close the connection before the
+        // reserved streams are opened.
         let flags = self.flags();
         if flags.contains(ConnectionFlags::SERVER)
             && !flags.contains(ConnectionFlags::DISCONNECT_WHEN_READY)
@@ -557,12 +568,10 @@ impl Connection {
         }
     }
 
-    /// Returns whether a local stream can be opened without waiting, the
-    /// connection is not failed, closing or disconnecting and the stream limit
-    /// is not reached.
+    /// Returns `true` if a local stream can be opened without waiting.
     ///
-    /// Checks the same state as `check_error_with_disconnect()` without
-    /// creating an error.
+    /// Checks the stream limit and the same state as
+    /// `check_error_with_disconnect()`, without creating an error.
     pub(crate) fn is_ready(&self) -> bool {
         let err = self.0.error.take();
         let failed = err.is_some();
@@ -579,7 +588,7 @@ impl Connection {
             && self.can_create_new_stream()
     }
 
-    /// Reserves a local stream, the stream is counted as active.
+    /// Reserves a local stream slot; the reservation counts as an active stream.
     pub(crate) fn reserve_stream(&self) -> bool {
         if self.is_ready() {
             self.0
@@ -610,9 +619,9 @@ impl Connection {
 
     /// Opens a stream using a reservation.
     ///
-    /// Reserved stream can be opened while graceful disconnect is in progress.
-    /// Fails with `LocalReset(REFUSED_STREAM)` if the peer lowered its stream
-    /// limit below the open streams.
+    /// A reserved stream can be opened during graceful disconnect, but not
+    /// after a received `GOAWAY`. Fails with `LocalReset(REFUSED_STREAM)` if
+    /// the peer lowered its stream limit to the number of open streams or below.
     pub(crate) fn send_reserved_request(
         &self,
         authority: ByteString,
@@ -651,7 +660,7 @@ impl Connection {
         Ok(stream)
     }
 
-    // stream must be counted in `active_local_streams`
+    // the caller counts the stream in `active_local_streams`
     fn open_stream(
         &self,
         authority: ByteString,
@@ -687,7 +696,8 @@ impl Connection {
         self.0.streams.borrow_mut().insert(id, stream.clone());
         stream.send_headers(Headers::new(id, pseudo, headers, eof));
 
-        // new streams need a new connection (RFC 9113 §5.1.1)
+        // the last client stream ID is used; new streams need a new
+        // connection (RFC 9113 §5.1.1)
         if id == StreamId::MAX {
             self.disconnect_when_ready();
         }
@@ -706,7 +716,9 @@ impl Connection {
         self.0.pings_count.get()
     }
 
-    /// Local capacity timeouts do not count toward the peer's reset limit.
+    /// Drops a stream reset after a capacity timeout.
+    ///
+    /// Local timeouts do not count toward the peer's reset limit.
     pub(crate) fn capacity_timeout(&self, id: StreamId) {
         self.0.drop_stream(id);
     }
@@ -720,13 +732,14 @@ impl ConnectionState {
         self.go_away_last_id.get().unwrap_or_else(|| self.last_id.get())
     }
 
-    /// data received, decrease receive window size
+    /// Decreases the connection receive window by received `DATA`.
     fn data_received(&self, size: u32) {
         self.recv_window.set(self.recv_window.get().dec(size));
         self.recv_size.set(self.recv_size.get() + size);
     }
 
-    /// data consumed, update connection window size if needed
+    /// Releases consumed `DATA` and sends a connection `WINDOW_UPDATE` once
+    /// the configured threshold is reached.
     fn data_consumed(&self, size: u32) {
         let recv_size = self.recv_size.get() - size;
         self.recv_size.set(recv_size);
@@ -745,7 +758,7 @@ impl ConnectionState {
     }
 
     fn update_rst_count(&self) -> Result<(), Error<ConnectionError>> {
-        // old history decays, a long-lived connection cannot bank
+        // old history decays, so a long-lived connection cannot bank
         // allowance for a burst of resets
         let mut count = self.rst_count.get();
         let mut streams_count = self.streams_count.get();
@@ -772,7 +785,9 @@ impl ConnectionState {
         self.flags.get().contains(ConnectionFlags::UNKNOWN_STREAMS)
     }
 
-    /// Checks if the stream id is used already, the stream is closed if it is not in the map
+    /// Returns `true` if `id` was opened already.
+    ///
+    /// A used id that is not in the stream map belongs to a closed stream.
     fn is_used_id(&self, id: StreamId) -> bool {
         if id.is_client_initiated() == self.flags.get().contains(ConnectionFlags::SERVER) {
             id <= self.last_id.get()
@@ -792,7 +807,7 @@ impl ConnectionState {
         let local = self.active_local_streams.get().saturating_sub(1);
         self.active_local_streams.set(local);
 
-        // wake a waiter for each free slot, woken waiters re-check the limit
+        // wake a waiter for each free slot; woken waiters re-check the limit
         if let Some(max) = self.local_max_concurrent_streams.get() {
             self.wake_waiters(max.saturating_sub(local));
         }
@@ -819,8 +834,8 @@ impl ConnectionState {
     fn enqueue_blocked(&self, id: StreamId) {
         let mut blocked = self.blocked.borrow_mut();
 
-        // ids of closed streams are skipped when dequeued, drop them before
-        // they outnumber the open streams
+        // ids of closed streams are skipped when dequeued; drop them once
+        // the queue holds twice as many ids as there are open streams
         if blocked.len() >= MIN_BLOCKED_COMPACTION
             && let Ok(streams) = self.streams.try_borrow()
             && blocked.len() >= streams.len() * 2
@@ -830,8 +845,10 @@ impl ConnectionState {
         blocked.push_back(id);
     }
 
-    /// Wakes queued streams in arrival order, each woken stream claims
-    /// up to its stream window of the unclaimed connection send capacity.
+    /// Wakes queued streams in arrival order.
+    ///
+    /// Each woken stream claims up to its stream window of the unclaimed
+    /// connection send capacity.
     ///
     /// Waking only as many senders as the capacity can serve avoids waking
     /// every blocked sender when a small window update arrives.
@@ -851,7 +868,7 @@ impl ConnectionState {
     }
 
     fn release_claim(&self, claim: WindowSize) {
-        // claims are dropped with the streams on connection failure
+        // claims are reset with the streams on connection failure
         self.claimed.set(self.claimed.get().saturating_sub(claim));
     }
 
@@ -909,8 +926,8 @@ impl ConnectionState {
         }
         let flags = self.flags.get();
 
-        // Close connection, streams failed by a connection error are already
-        // removed, the connection error handler closes the connection
+        // finish a graceful disconnect. Streams failed by a connection error
+        // are removed beforehand; the error handler closes the connection.
         if removed
             && empty
             && self.reserved_streams.get() == 0
@@ -921,21 +938,23 @@ impl ConnectionState {
             return;
         }
 
-        // Frames sent before the peer saw our reset are ignored, frames after
-        // the peer closed the stream itself are a stream error (RFC 9113 §5.1)
+        // frames sent before the peer saw our reset are ignored. A stream the
+        // peer closed is not retained; later frames for it are an error
+        // (RFC 9113 §5.1).
         if reset && flags.contains(ConnectionFlags::UNKNOWN_STREAMS) {
             self.local_pending_reset.add(id, &self.local_config);
         }
     }
 }
 
-/// HEADERS for a stream that is not tracked by the connection.
+/// Classifies `HEADERS` for a stream that is not tracked by the connection.
 enum UntrackedHeaders {
-    /// The stream is reset, the frame is ignored
+    /// A recently reset stream; the frame is ignored.
     Ignore,
-    /// A closed stream opened by the client itself
+    /// A closed locally initiated stream, or an idle one if unknown streams are
+    /// not errors; only a client gets these.
     Closed,
-    /// A new stream opened by the peer
+    /// A new stream opened by the peer.
     New,
 }
 
@@ -977,10 +996,7 @@ impl RecvHalfConnection {
     pub(crate) fn recv_headers(&self, frm: Headers) -> Result<Option<(StreamRef, Message)>, EitherError> {
         let id = frm.stream_id();
 
-        // 1. CORRECTION: Check logic priority
-        // First we check if it's an ALREADY EXISTING stream.
-        // If the stream exists (is OPEN or HALF_CLOSED), we accept the frame regardless of the last_id.
-        // This allows intermediate trailers and headers.
+        // a tracked stream handles its own `HEADERS`, such as responses and trailers
         if let Some(stream) = self.query(id) {
             match stream.recv_headers(frm) {
                 Ok(item) => return Ok(item.map(move |msg| (stream, msg))),
@@ -988,7 +1004,6 @@ impl RecvHalfConnection {
             }
         }
 
-        // 2. The stream does NOT exist on our map, it is reset, closed or new
         match self.untracked_headers(id).map_err(Either::Left)? {
             UntrackedHeaders::Ignore => return Ok(None),
             UntrackedHeaders::Closed => {
@@ -998,13 +1013,10 @@ impl RecvHalfConnection {
             UntrackedHeaders::New => {}
         }
 
-        // 3. Update last_id (Valid new stream)
         self.0.last_id.set(id);
 
-        // 4. New Stream Validation Logic (Disconnect, Max Concurrency, Pseudo Headers)
-
-        // Refuse all new streams if connection is preparing for disconnect,
-        // the peer might not know yet, so refusals are not counted
+        // refuse new streams during graceful disconnect. The peer might not
+        // know yet, so refusals do not count toward the reset limit.
         if self
             .0
             .flags
@@ -1016,8 +1028,8 @@ impl RecvHalfConnection {
             return Ok(None);
         }
 
-        // Max concurrent streams check, exceeding the limit is a stream
-        // error (RFC 9113 §5.1.2), refusals count toward the reset limit
+        // exceeding the stream limit is a stream error (RFC 9113 §5.1.2);
+        // refusals count toward the reset limit
         if let Some(max) = self.0.local_config.remote_max_concurrent_streams
             && self.0.active_remote_streams.get() >= max
         {
@@ -1026,8 +1038,7 @@ impl RecvHalfConnection {
             return self.reset_unknown_stream(id, frame::Reason::REFUSED_STREAM, frm.is_end_stream());
         }
 
-        // Pseudo-headers validation, a malformed request is
-        // a stream error (RFC 9113 §8.1.1)
+        // a malformed request is a stream error (RFC 9113 §8.1.1)
         let pseudo = frm.pseudo();
         // CONNECT omits `:scheme` and `:path` (RFC 9113 §8.5)
         let connect = pseudo.method == Some(Method::CONNECT);
@@ -1058,7 +1069,6 @@ impl RecvHalfConnection {
             self.0.streams_count.set(self.0.streams_count.get() + 1);
             self.reset_unknown_stream(id, err.reason(), frm.is_end_stream())
         } else {
-            // Create the new stream
             let stream = StreamRef::new(id, true, Connection(self.0.clone()));
             self.0.streams_count.set(self.0.streams_count.get() + 1);
             self.0.streams.borrow_mut().insert(id, stream.clone());
@@ -1072,8 +1082,10 @@ impl RecvHalfConnection {
         }
     }
 
-    /// Handles a frame that is invalid for its stream only, the stream is
-    /// reset and the connection continues.
+    /// Handles a frame that is invalid for its stream only.
+    ///
+    /// The stream is reset and the connection continues. An invalid `PRIORITY`
+    /// for an untracked stream is a connection error.
     pub(crate) fn recv_invalid_frame(
         &self,
         frm: frame::InvalidFrame,
@@ -1087,10 +1099,10 @@ impl RecvHalfConnection {
             return Err(Either::Right(StreamErrorInner::new(stream, err)));
         }
 
-        // PRIORITY can be sent for any stream, but RST_STREAM must not be
-        // sent for an idle stream (RFC 9113 §6.4), so an invalid PRIORITY
-        // for an untracked stream is a connection error. Only HEADERS and
-        // PRIORITY frames are invalid for their stream only.
+        // the codec reports only `HEADERS` and `PRIORITY` frames as invalid
+        // for their stream. `PRIORITY` can be sent for an idle stream, but
+        // `RST_STREAM` must not be (RFC 9113 §6.4), so an invalid `PRIORITY`
+        // for an untracked stream is a connection error.
         if frm.kind() != frame::Kind::Headers {
             return Err(Either::Left(Error::new(
                 ConnectionError::Decoder(frm.error()),
@@ -1098,7 +1110,7 @@ impl RecvHalfConnection {
             )));
         }
 
-        // an invalid HEADERS frame still opens and closes the stream
+        // an invalid `HEADERS` frame still opens and closes the stream
         match self.untracked_headers(id).map_err(Either::Left)? {
             UntrackedHeaders::Ignore => Ok(None),
             UntrackedHeaders::Closed => self.reset_unknown_stream(id, err.reason(), frm.is_end_stream()),
@@ -1110,12 +1122,12 @@ impl RecvHalfConnection {
         }
     }
 
-    /// Checks HEADERS for a stream that is not tracked by the connection.
+    /// Classifies `HEADERS` for a stream that is not tracked by the connection.
     fn untracked_headers(&self, id: StreamId) -> Result<UntrackedHeaders, Error<ConnectionError>> {
         let err = |msg| Err(Error::new(ConnectionError::InvalidStreamId(msg), self.service()));
 
-        // a server can open streams only with PUSH_PROMISE, push is never
-        // enabled (RFC 9113 §5.1.1, §8.4)
+        // `HEADERS` open client streams only. A server opens streams only
+        // with `PUSH_PROMISE`, and push is never enabled (RFC 9113 §5.1.1, §8.4).
         if !id.is_client_initiated() {
             return err("Invalid id in received headers frame");
         }
@@ -1152,9 +1164,11 @@ impl RecvHalfConnection {
         Ok(None)
     }
 
-    /// Retains a reset stream unless the peer closed its side, the peer can
-    /// still send frames before it sees the reset, frames after the peer
-    /// closed the stream are an error (RFC 9113 §5.1)
+    /// Retains a reset stream so that frames the peer sent before it saw the
+    /// reset are ignored (RFC 9113 §5.1).
+    ///
+    /// A stream the peer closed is not retained; later frames for it are an
+    /// error. Nothing is retained if unknown streams are not errors.
     fn retain_reset(&self, id: StreamId, end_stream: bool) {
         if !end_stream && self.0.err_unknown_streams() {
             self.0.local_pending_reset.add(id, &self.0.local_config);
@@ -1172,8 +1186,9 @@ impl RecvHalfConnection {
             )));
         }
 
-        // empty frames carry nothing, a flood of them only costs processing.
-        // counted before the stream lookup, frames for closed streams count too
+        // empty frames carry nothing; a flood of them only costs processing.
+        // They are counted before the stream lookup, so frames for closed
+        // streams count too.
         if !frm.payload().is_empty() {
             self.0.empty_data.set(0);
         } else if !frm.is_end_stream() {
@@ -1194,13 +1209,13 @@ impl RecvHalfConnection {
                 Err(kind) => Err(Either::Right(StreamErrorInner::new(stream, kind))),
             }
         } else if self.0.local_pending_reset.is_pending(frm.stream_id()) {
-            // the stream is reset already, frames sent before the peer saw
-            // the reset must be ignored (RFC 9113 §5.1)
+            // frames sent before the peer saw the reset are ignored (RFC 9113 §5.1)
             self.0.data_received(frm.flow_controlled_len());
             self.0.data_consumed(frm.flow_controlled_len());
             Ok(None)
         } else if !self.0.err_unknown_streams() || self.0.is_used_id(frm.stream_id()) {
-            // closed stream, the connection level recv window is released
+            // a closed stream, or any unknown stream if those are not errors;
+            // the connection receive window is released
             self.0.data_received(frm.flow_controlled_len());
             self.0.data_consumed(frm.flow_controlled_len());
 
@@ -1214,7 +1229,7 @@ impl RecvHalfConnection {
         }
     }
 
-    /// The first frame from the peer must be SETTINGS (RFC 9113 §3.4)
+    /// Checks that the peer's first frame is a non-ack `SETTINGS` (RFC 9113 §3.4).
     pub(crate) fn check_first_frame(&self, frame: &frame::Frame) -> Result<(), Error<ConnectionError>> {
         if self.flags().contains(ConnectionFlags::REMOTE_SETTINGS)
             || matches!(frame, frame::Frame::Settings(s) if !s.is_ack())
@@ -1246,6 +1261,7 @@ impl RecvHalfConnection {
                 self.0.codec.set_recv_frame_size(max as usize);
             }
 
+            // the local `SETTINGS_INITIAL_WINDOW_SIZE` applies once acknowledged
             let upd = self.0.local_config.window_sz - frame::DEFAULT_INITIAL_WINDOW_SIZE;
 
             let mut stream_errors = Vec::new();
@@ -1258,7 +1274,6 @@ impl RecvHalfConnection {
                     }
                 };
                 if let Some(val) = val {
-                    // send window size update to the peer
                     self.encode(WindowUpdate::new(stream.id(), val));
                 }
             }
@@ -1287,8 +1302,8 @@ impl RecvHalfConnection {
                 }
                 self.0.codec.set_send_header_table_size(max as usize);
             }
-            // until the first SETTINGS the peer's limit is assumed, without
-            // the setting the limit is removed
+            // a default stream limit applies until the peer's first `SETTINGS`.
+            // If that frame omits the setting, there is no limit.
             let first = !self.flags().contains(ConnectionFlags::REMOTE_SETTINGS);
             self.set_flags(ConnectionFlags::REMOTE_SETTINGS);
             let max = settings.max_concurrent_streams();
@@ -1300,29 +1315,18 @@ impl RecvHalfConnection {
                 self.0.notify_capacity();
             }
 
-            // RFC 7540 §6.9.2
-            //
-            // In addition to changing the flow-control window for streams that are
-            // not yet active, a SETTINGS frame can alter the initial flow-control
-            // window size for streams with active flow-control windows (that is,
-            // streams in the "open" or "half-closed (remote)" state). When the
-            // value of SETTINGS_INITIAL_WINDOW_SIZE changes, a receiver MUST adjust
-            // the size of all stream flow-control windows that it maintains by the
-            // difference between the new value and the old value.
-            //
-            // A change to `SETTINGS_INITIAL_WINDOW_SIZE` can cause the available
-            // space in a flow-control window to become negative. A sender MUST
-            // track the negative flow-control window and MUST NOT send new
-            // flow-controlled frames until it receives WINDOW_UPDATE frames that
-            // cause the flow-control window to become positive.
+            // a changed `SETTINGS_INITIAL_WINDOW_SIZE` adjusts the send window
+            // of every stream that can still send by the difference. A window
+            // can become negative; it blocks sending until `WINDOW_UPDATE`
+            // frames make it positive (RFC 9113 §6.9.2).
             if let Some(val) = settings.initial_window_size() {
                 let old_val = self.0.remote_window_sz.get();
                 self.0.remote_window_sz.set(val);
                 log::trace!("Update remote initial window size to {val} from {old_val}");
 
-                // RFC 9113 §6.9.2, a window overflow caused by the change is
-                // a connection error of type FLOW_CONTROL_ERROR. Repeated values
-                // apply in order (§6.5.3), windows peak at the largest one.
+                // a window overflow caused by the change is a connection error
+                // of type `FLOW_CONTROL_ERROR` (RFC 9113 §6.9.2). Repeated values
+                // apply in order (RFC 9113 §6.5.3), so windows peak at the largest.
                 let peak = settings.max_initial_window_size().unwrap_or(val);
                 for upd in [peak - old_val, val - peak] {
                     if upd == 0 {
@@ -1340,7 +1344,7 @@ impl RecvHalfConnection {
                 }
             }
 
-            // Ack settings to the peer once they are applied (RFC 9113 §6.5.3)
+            // acknowledge the settings once they are applied (RFC 9113 §6.5.3)
             self.encode(frame::Settings::ack());
         }
         Ok(())
@@ -1407,8 +1411,8 @@ impl RecvHalfConnection {
                 self.service(),
             )))
         } else if let Some(stream) = self.query(id) {
-            // the response is complete, the server stops the request body,
-            // the final message is already published
+            // the server stops the request body after a complete response
+            // (RFC 9113 §8.1); the final message is already published
             let complete = !stream.is_remote()
                 && stream.recv_state().is_closed()
                 && frm.reason() == frame::Reason::NO_ERROR;
@@ -1425,10 +1429,10 @@ impl RecvHalfConnection {
         } else if self.0.local_pending_reset.remove(id) {
             self.update_rst_count().map_err(Either::Left)
         } else if !self.0.err_unknown_streams() {
-            // late reset for a stream that is already forgotten
+            // unknown streams are not errors
             Ok(())
         } else if self.0.is_used_id(id) {
-            // late reset for a closed stream, it counts toward the reset limit
+            // a late reset for a closed stream counts toward the reset limit
             self.update_rst_count().map_err(Either::Left)
         } else {
             // RST_STREAM for an idle stream is a connection error (RFC 9113 §6.4)
@@ -1448,11 +1452,11 @@ impl RecvHalfConnection {
         }
     }
 
-    /// Handles a received GOAWAY frame (RFC 9113 §6.8).
+    /// Handles a received `GOAWAY` frame (RFC 9113 §6.8).
     ///
-    /// Locally initiated streams above `last_stream_id` were not processed
-    /// by the peer and are failed, and new streams are refused. Remaining
-    /// streams complete normally, the connection closes after that.
+    /// Locally initiated streams above `last_stream_id` were not processed by
+    /// the peer; they are failed and returned. New streams are refused. The
+    /// remaining streams complete normally, then the connection closes.
     pub(crate) fn recv_go_away(
         &self,
         reason: frame::Reason,
@@ -1506,9 +1510,10 @@ impl RecvHalfConnection {
         self.flags().contains(ConnectionFlags::SETTINGS_TIMEOUT)
     }
 
-    /// Removes all streams, taken streams are not released by `drop_stream`
-    /// so the active stream counters are reset here. Reservations stay
-    /// counted until they are released.
+    /// Removes all streams, their blocked queue entries and claims.
+    ///
+    /// Taken streams are not released by `drop_stream`, so the active stream
+    /// counters are reset here. Reservations stay counted until released.
     fn take_streams(&self) -> HashMap<StreamId, StreamRef> {
         let streams = mem::take(&mut *self.0.streams.borrow_mut());
         self.0.streams_peak.set(0);
@@ -1562,7 +1567,8 @@ impl RecvHalfConnection {
         for stream in streams.values() {
             stream.set_failed_stream(Error::new(OperationError::Disconnected, self.service()));
         }
-        // graceful disconnect is in progress, no streams are left
+        // taken streams are not released by `drop_stream`, so a graceful
+        // disconnect that waited for them finishes here
         if !streams.is_empty()
             && self.0.reserved_streams.get() == 0
             && self
@@ -1645,8 +1651,10 @@ impl Drop for ConnectionState {
     }
 }
 
-/// Passes the wake up to the next waiter if the woken waiter is dropped,
-/// and removes the queued sender of a cancelled waiter.
+/// Stream slot waiter guard.
+///
+/// On drop, passes an unconsumed wake to the next waiter and removes the
+/// queued sender of a cancelled waiter.
 struct ReadyWaiter<'a> {
     rx: Option<pool::Receiver<()>>,
     state: &'a ConnectionState,
@@ -1667,7 +1675,9 @@ impl Drop for ReadyWaiter<'_> {
     }
 }
 
-/// Recently closed stream ids, allocated on the first retained id.
+/// Recently reset stream IDs, allocated on the first retained id.
+///
+/// Holds at most `reset_max` ids, each for `reset_duration`.
 #[derive(Default)]
 struct Pending(Cell<Option<Box<PendingInner>>>);
 
@@ -1712,7 +1722,7 @@ impl Pending {
         });
         inner.duration = config.reset_duration;
 
-        // a repeated reset refreshes the entry, a stale duplicate would
+        // a repeated reset refreshes the entry; a stale duplicate would
         // forget the id early
         if inner.ids.remove(&id)
             && let Some(idx) = inner.queue.iter().position(|item| item.0 == id)
@@ -1723,7 +1733,7 @@ impl Pending {
         let current_time = now();
         inner.expire(current_time);
 
-        // shrink size of ids
+        // keep at most `reset_max` ids
         while inner.queue.len() >= config.reset_max {
             if let Some((id, _)) = inner.queue.pop_front() {
                 inner.ids.remove(&id);
@@ -1956,6 +1966,67 @@ mod tests {
             Poll::Ready(ntex::io::IoStatusUpdate::Timeout)
         ));
         assert_eq!(con.pings_count(), u16::MAX);
+    }
+
+    /// STATEMENT: The keep-alive timer stops without sending a ping once the settings
+    /// acknowledgment timed out, the connection is closed, or the connection is dropped.
+    ///
+    /// HOW:
+    /// - Create a client connection whose local settings are not acknowledged and expire
+    ///   both deadlines through `Connection::timer_expired`.
+    /// - Verify the call returns `false`, sets the settings timeout, and writes no `Ping`.
+    /// - Create a second connection, close its io and wait until it is stopped, expire only
+    ///   the ping deadline, and verify it returns `false`, writes no `Ping`, and leaves the
+    ///   ping count at zero.
+    /// - Drop the second connection and verify the ping deadline returns `false`.
+    #[ntex::test]
+    async fn test_keepalive_stops_on_settings_timeout_or_close() {
+        let new = || {
+            let (wire, peer) = ntex::io::testing::IoTest::create();
+            peer.remote_buffer_cap(1024 * 1024);
+            let cfg = SharedCfg::new("CLI")
+                .add(
+                    ServiceConfig::new()
+                        .set_ping_timeout(Seconds::ZERO)
+                        .set_settings_timeout(Seconds::ZERO),
+                )
+                .build();
+            let io = Io::new(wire, cfg.clone());
+            let con = super::Connection::new(
+                false,
+                io.get_ref(),
+                Codec::default(),
+                cfg.get(),
+                false,
+                false,
+                ntex::channel::pool::new(),
+            );
+            (io, peer, con)
+        };
+        let codec = Codec::default();
+
+        let (io, peer, con) = new();
+        io.flush(true).await.unwrap();
+        let _ = client_frames(&peer, &codec);
+        let weak = super::Rc::downgrade(&con.0);
+        assert!(!super::Connection::timer_expired(&weak, true, true));
+        assert!(con.flags().contains(super::ConnectionFlags::SETTINGS_TIMEOUT));
+        io.flush(true).await.unwrap();
+        assert_eq!(client_frames(&peer, &codec), [] as [frame::Frame; 0]);
+
+        let (io, peer, con) = new();
+        io.flush(true).await.unwrap();
+        let _ = client_frames(&peer, &codec);
+        io.close();
+        sleep(Millis(50)).await;
+        assert!(con.is_closed());
+        let weak = super::Rc::downgrade(&con.0);
+        assert!(!super::Connection::timer_expired(&weak, false, true));
+        assert_eq!(client_frames(&peer, &codec), [] as [frame::Frame; 0]);
+        assert_eq!(con.pings_count(), 0);
+
+        drop(con);
+        assert!(!super::Connection::timer_expired(&weak, false, true));
     }
 
     /// STATEMENT: Connection deadlines leave the shared timer once they are no longer needed.
@@ -2359,6 +2430,54 @@ mod tests {
             assert_eq!(con.0.recv_size.get(), 0);
         }
         recv.disconnect();
+    }
+
+    /// STATEMENT: A server stream cannot send payload before its response headers, and the
+    /// failed call sends nothing.
+    ///
+    /// HOW:
+    /// - Create a server connection and receive request headers that open stream 1.
+    /// - Send payload on the stream before any response and verify it fails with
+    ///   `OperationError::Idle`.
+    /// - Verify the connection wrote no frames for it.
+    #[ntex::test]
+    async fn test_server_payload_before_response_is_idle() {
+        let (wire, peer) = ntex::io::testing::IoTest::create();
+        peer.remote_buffer_cap(1024 * 1024);
+        let cfg = SharedCfg::new("SRV")
+            .add(
+                ServiceConfig::new()
+                    .set_ping_timeout(Seconds::ZERO)
+                    .set_settings_timeout(Seconds::ZERO),
+            )
+            .build();
+        let io = Io::new(wire, cfg.clone());
+        let codec = Codec::default();
+        let con = super::Connection::new(
+            true,
+            io.get_ref(),
+            codec.clone(),
+            cfg.get(),
+            false,
+            false,
+            ntex::channel::pool::new(),
+        );
+        io.flush(true).await.unwrap();
+        let _ = client_frames(&peer, &codec);
+
+        let pseudo = frame::PseudoHeaders {
+            method: Some(Method::GET),
+            scheme: Some("http".into()),
+            path: Some("/".into()),
+            ..Default::default()
+        };
+        let hdrs = frame::Headers::new(frame::StreamId::CLIENT, pseudo, HeaderMap::new(), true);
+        let (stream, _msg) = con.recv_half().recv_headers(hdrs).unwrap().unwrap();
+
+        let err = stream.send_payload("early", true).await.unwrap_err();
+        assert_eq!(*err, h2::OperationError::Idle);
+        io.flush(true).await.unwrap();
+        assert_eq!(client_frames(&peer, &codec), [] as [frame::Frame; 0]);
     }
 
     /// STATEMENT: Only locally reset streams enter reset history, late frames on a stream
@@ -3063,7 +3182,7 @@ mod tests {
             "{err:?}"
         );
 
-        // the stream id is not used, the next request gets the first id
+        // the stream ID is not used, the next request gets the first id
         let (_snd, rcv) = client
             .send(Method::GET, "/".into(), HeaderMap::new(), true)
             .await
@@ -3608,6 +3727,89 @@ mod tests {
         io.send(pl.clone().into(), &codec).await.unwrap();
         let res = get_reset(io.recv(&codec).await.unwrap().unwrap());
         assert_eq!(res.reason(), Reason::STREAM_CLOSED);
+    }
+
+    /// STATEMENT: A request whose headers are malformed for a new stream, such as an invalid or
+    /// non-zero `content-length` without a body, is a stream error that resets only that stream
+    /// (RFC 9113 §8.1.1).
+    ///
+    /// HOW:
+    /// - Start a server whose handler answers every request with `200` and send request
+    ///   headers on stream 1 with `content-length: abc` and on stream 3 with
+    ///   `content-length: 5` and `END_STREAM`.
+    /// - Verify each stream receives `RST_STREAM` with `Reason::PROTOCOL_ERROR`.
+    /// - Send a valid request on stream 5 and verify the server answers it with `200`.
+    #[ntex::test]
+    async fn test_malformed_new_request_resets_stream() {
+        let srv = test::server_with_config(
+            async |()| {
+                fn_service(async move |io: Io<_>| {
+                    let _ = h2::server::handle_one(
+                        io.into(),
+                        Pipeline::new((), async move |msg: h2::Message| {
+                            if matches!(msg.kind, h2::MessageKind::Headers { .. }) {
+                                msg.stream()
+                                    .send_response(ntex::http::StatusCode::OK, HeaderMap::new(), true)
+                                    .unwrap();
+                            }
+                            Ok::<_, h2::StreamError>(())
+                        }),
+                        Pipeline::new(
+                            (),
+                            fn_service(async move |msg: h2::Control<h2::StreamError>| {
+                                Ok::<_, ()>(msg.ack())
+                            })
+                            .map_err(|()| unreachable!()),
+                        ),
+                    )
+                    .await;
+
+                    Ok::<_, ()>(())
+                })
+            },
+            SharedCfg::new("SRV").add(ServiceConfig::new().set_ping_timeout(Seconds::ZERO)),
+        );
+
+        let addr = ntex::connect::Connect::new("localhost").set_addr(Some(srv.addr()));
+        let io = ntex::connect::connect(addr).await.unwrap();
+        let codec = Codec::default();
+        let _ = io.with_write_src(|buf| buf.extend_from_slice(&PREFACE));
+        io.encode(frame::Settings::default().into(), &codec).unwrap();
+
+        // settings & window
+        let _ = io.recv(&codec).await;
+        let _ = io.recv(&codec).await;
+        let _ = io.recv(&codec).await;
+
+        let pseudo = frame::PseudoHeaders {
+            method: Some(Method::POST),
+            scheme: Some("https".into()),
+            authority: Some("localhost".into()),
+            path: Some("/".into()),
+            ..Default::default()
+        };
+        for (id, len, eof) in [(1, "abc", false), (3, "5", true)] {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(
+                ntex::http::header::CONTENT_LENGTH,
+                ntex::http::header::HeaderValue::from_static(len),
+            );
+            let frm = frame::Headers::new(id.into(), pseudo.clone(), hdrs, eof);
+            io.send(frm.into(), &codec).await.unwrap();
+            let res = get_reset(io.recv(&codec).await.unwrap().unwrap());
+            assert_eq!(u32::from(res.stream_id()), id);
+            assert_eq!(res.reason(), Reason::PROTOCOL_ERROR);
+        }
+
+        let frm = frame::Headers::new(5.into(), pseudo, HeaderMap::new(), true);
+        io.send(frm.into(), &codec).await.unwrap();
+        match io.recv(&codec).await.unwrap().unwrap() {
+            frame::Frame::Headers(hdrs) => {
+                assert_eq!(u32::from(hdrs.stream_id()), 5);
+                assert_eq!(hdrs.pseudo().status, Some(ntex::http::StatusCode::OK));
+            }
+            frm => panic!("unexpected frame: {frm:?}"),
+        }
     }
 
     /// STATEMENT: Late frames for streams purged from reset history do not cause connection
@@ -4829,6 +5031,31 @@ mod tests {
         ));
     }
 
+    /// STATEMENT: The capacity timeout of a queued sender wakes it without revoking claims or
+    /// resetting the stream when unclaimed connection capacity is already available.
+    ///
+    /// HOW:
+    /// - Block two senders with a capacity timeout and open the connection window for the
+    ///   first one, which polls and gets the capacity, releasing its claim, but does not send.
+    /// - Expire the second sender's timer and verify it is woken, not reset, and no capacity
+    ///   is claimed.
+    /// - Poll the second sender and verify it gets the ten bytes.
+    #[ntex::test]
+    async fn test_capacity_timeout_wakes_sender_with_unclaimed_capacity() {
+        let s = BlockedSenders::new(2, 10, Seconds(30)).await;
+        s.connection_update(10);
+        assert_eq!(s.wakes(), [1, 0]);
+        assert!(matches!(s.poll(0), std::task::Poll::Ready(Ok(10))));
+        assert_eq!(s.con().0.claimed.get(), 0);
+        assert_eq!(s.wakes(), [1, 0]);
+
+        s.stream(1).capacity_timeout();
+        assert_eq!(s.wakes(), [1, 1]);
+        assert!(!s.stream(1).is_reset());
+        assert_eq!(s.con().0.claimed.get(), 0);
+        assert!(matches!(s.poll(1), std::task::Poll::Ready(Ok(10))));
+    }
+
     /// STATEMENT: The capacity timeout of a queued sender revokes the connection capacity
     /// claimed by a woken sender that did not run, and claims it for the queued sender.
     ///
@@ -5146,6 +5373,114 @@ mod tests {
         assert!(res.unwrap().unwrap().is_err());
     }
 
+    /// STATEMENT: A sender blocked by I/O write backpressure fails with `Closed` when another
+    /// task closes the send side with trailers.
+    ///
+    /// HOW:
+    /// - Give both windows ample capacity, stop peer reads, and spawn a one-megabyte payload
+    ///   send.
+    /// - Verify the task remains pending, then send trailers on the same stream.
+    /// - Check the task returns `OperationError::Closed(None)` within 500 milliseconds.
+    #[ntex::test]
+    async fn test_write_backpressure_wait_fails_on_send_close() {
+        let (client, srv) = window_client(i32::MAX as u32).await;
+        let codec = Codec::default();
+        srv.write(window_update_frame(
+            0,
+            i32::MAX as u32 - frame::DEFAULT_INITIAL_WINDOW_SIZE as u32,
+        ));
+        let (stream, _recv) = client
+            .send(Method::POST, "/".into(), HeaderMap::default(), false)
+            .await
+            .unwrap();
+        sleep(Millis(50)).await;
+        let _ = client_frames(&srv, &codec);
+
+        srv.remote_buffer_cap(0);
+        let s = stream.stream().clone();
+        let fut =
+            ntex::rt::spawn(
+                async move { s.send_payload(Bytes::from(vec![b'x'; 1024 * 1024]), true).await },
+            );
+        sleep(Millis(100)).await;
+        assert!(!fut.is_finished());
+
+        stream.send_trailers(HeaderMap::default()).unwrap();
+        let err = ntex::time::timeout(Millis(500), fut)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(*err, h2::OperationError::Closed(None));
+    }
+
+    /// STATEMENT: A sender blocked by I/O write backpressure fails with `Disconnected` when the
+    /// io cannot flush its write buffer in time.
+    ///
+    /// HOW:
+    /// - Configure a one-second io write timeout, give both windows ample capacity, stop peer
+    ///   reads, and spawn a one-megabyte payload send.
+    /// - Verify the task remains pending, then wait for the write timeout.
+    /// - Check the task returns `OperationError::Disconnected` within three seconds.
+    #[ntex::test]
+    async fn test_write_backpressure_wait_fails_on_write_timeout() {
+        let (io, srv) = ntex::io::testing::IoTest::create();
+        srv.remote_buffer_cap(1024 * 1024);
+        let cfg = SharedCfg::new("CLI")
+            .add(ntex::io::IoConfig::new().set_write_timeout(Seconds(1)))
+            .build();
+        let client = h2::client::SimpleClient::new(Io::new(io, cfg), false, "localhost".into());
+        srv.write(initial_window_frame(i32::MAX as u32));
+        sleep(Millis(50)).await;
+        let codec = Codec::default();
+        srv.write(window_update_frame(
+            0,
+            i32::MAX as u32 - frame::DEFAULT_INITIAL_WINDOW_SIZE as u32,
+        ));
+        let (stream, _recv) = client
+            .send(Method::POST, "/".into(), HeaderMap::default(), false)
+            .await
+            .unwrap();
+        sleep(Millis(50)).await;
+        let _ = client_frames(&srv, &codec);
+
+        srv.remote_buffer_cap(0);
+        let s = stream.stream().clone();
+        let fut =
+            ntex::rt::spawn(
+                async move { s.send_payload(Bytes::from(vec![b'x'; 1024 * 1024]), true).await },
+            );
+        sleep(Millis(100)).await;
+        assert!(!fut.is_finished());
+
+        let err = ntex::time::timeout(Millis(3_000), fut)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(*err, h2::OperationError::Disconnected);
+    }
+
+    /// STATEMENT: Payload that cannot be written because the connection io is already closed
+    /// fails with `Disconnected`, even before the connection observes the closure.
+    ///
+    /// HOW:
+    /// - Open a request stream with an open send side.
+    /// - Close the connection io directly, so no connection or stream error is set yet.
+    /// - Send payload and verify it fails with `OperationError::Disconnected`.
+    #[ntex::test]
+    async fn test_send_payload_after_io_close() {
+        let (client, _srv) = window_client(1024).await;
+        let (stream, _recv) = client
+            .send(Method::POST, "/".into(), HeaderMap::default(), false)
+            .await
+            .unwrap();
+
+        stream.stream().0.con.io().close();
+        let err = stream.send_payload("data", false).await.unwrap_err();
+        assert_eq!(*err, h2::OperationError::Disconnected);
+    }
+
     /// STATEMENT: A received `GoAway` rejects only later local streams and permits earlier
     /// streams to finish, per RFC 9113 §6.8.
     ///
@@ -5172,7 +5507,7 @@ mod tests {
             .unwrap();
         let _ = client_frames(&srv, &codec);
 
-        // GOAWAY, last stream id 1, INTERNAL_ERROR
+        // GOAWAY, last stream ID 1, INTERNAL_ERROR
         srv.write([0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2]);
         sleep(Millis(50)).await;
 
@@ -5603,6 +5938,76 @@ mod tests {
         }
         let status = ntex::http::StatusCode::from_u16(status).unwrap();
         frame::Headers::new(id, frame::PseudoHeaders::response(status), hdrs, eof)
+    }
+
+    /// STATEMENT: A client ignores response `Headers` for a stream it reset locally, because
+    /// the peer may have sent them before it saw the reset (RFC 9113 §5.1).
+    ///
+    /// HOW:
+    /// - Open a request stream that ends the send side and reset it locally with
+    ///   `Reason::CANCEL`, then drain the client output.
+    /// - Inject response headers for that stream, followed by a `Ping`.
+    /// - Verify the client answers only with the `Ping` acknowledgment, without a
+    ///   `RST_STREAM` or `GoAway`, and stays open.
+    #[ntex::test]
+    async fn test_client_ignores_headers_for_locally_reset_stream() {
+        let (client, srv) = window_client(1024).await;
+        let codec = Codec::default();
+        let (snd, _rcv) = client
+            .send(Method::GET, "/".into(), HeaderMap::default(), true)
+            .await
+            .unwrap();
+        let id = snd.stream().id();
+        assert!(snd.reset(Reason::CANCEL));
+        sleep(Millis(50)).await;
+        let _ = client_frames(&srv, &codec);
+
+        srv.write(peer_frame(&codec, response(id, 200, None, false)));
+        srv.write(peer_frame(&codec, frame::Ping::new([7; 8])));
+        sleep(Millis(50)).await;
+        let frames = client_frames(&srv, &codec);
+        assert!(
+            matches!(frames.as_slice(), [frame::Frame::Ping(ping)] if ping.is_ack()),
+            "{frames:?}"
+        );
+        assert!(!client.is_closed());
+    }
+
+    /// STATEMENT: A reserved stream cannot be opened after the peer's `GoAway`, because the peer
+    /// does not process new streams (RFC 9113 §6.8).
+    ///
+    /// HOW:
+    /// - Reserve a stream on a client, then inject a `GoAway` with `Reason::NO_ERROR`.
+    /// - Verify the client is disconnecting but not closed, since the reservation keeps it open.
+    /// - Send a request through the reservation and verify it fails with
+    ///   `ConnectionError::GoAway(Reason::NO_ERROR)`, writes no `Headers`, and the client then
+    ///   closes once the reservation is released.
+    #[ntex::test]
+    async fn test_reservation_after_go_away() {
+        let (client, srv) = window_client(1024).await;
+        let codec = Codec::default();
+        let _ = client_frames(&srv, &codec);
+
+        let reservation = client.reserve().unwrap();
+        srv.write(peer_frame(&codec, frame::GoAway::new(Reason::NO_ERROR)));
+        sleep(Millis(50)).await;
+        assert!(client.is_disconnecting());
+        assert!(!client.is_closed());
+
+        let err = reservation
+            .send(Method::GET, "/".into(), HeaderMap::default(), true)
+            .unwrap_err();
+        assert_eq!(
+            *err,
+            h2::OperationError::Connection(h2::ConnectionError::GoAway(Reason::NO_ERROR))
+        );
+        sleep(Millis(50)).await;
+        assert!(
+            !client_frames(&srv, &codec)
+                .iter()
+                .any(|f| matches!(f, frame::Frame::Headers(_)))
+        );
+        assert!(client.is_closed());
     }
 
     /// STATEMENT: A server cannot initiate a stream with `Headers` when push is disabled, per

@@ -1,12 +1,14 @@
 use std::{cell::Cell, io, rc::Rc};
 
-use ntex::http::{HeaderMap, Method};
+use ntex::http::{HeaderMap, Method, StatusCode};
 use ntex::io::{Io, IoBoxed, testing::IoTest};
 use ntex::service::{Ctx, Pipeline, Service, ServiceFactory, cfg::SharedCfg};
 use ntex::time::{Millis, Seconds};
+use ntex::util::{BytePages, BytesMut};
+use ntex_codec::{Decoder, Encoder};
 use ntex_h2::client::SimpleClient;
 use ntex_h2::server::{Server, ServerError, handle_one, handle_one2};
-use ntex_h2::{Control, ControlAck, Message, MessageKind, OperationError, ServiceConfig, frame};
+use ntex_h2::{Codec, Control, ControlAck, Message, MessageKind, OperationError, ServiceConfig, frame};
 
 const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -325,6 +327,89 @@ async fn server_without_control_service() {
         );
         assert!(client.is_closed());
     }
+}
+
+/// STATEMENT: After `ServiceConfig::shutdown` is requested, a connection served by
+/// `Server::run` disconnects gracefully: it sends `GoAway`, completes the open stream and the
+/// server returns.
+///
+/// HOW:
+/// - Run `Server::new` with a publish handler that requests `ServiceConfig::shutdown` when it
+///   receives request headers and then sends a 200 response.
+/// - From a raw peer, send the preface, settings and a request on stream 1.
+/// - After 100ms send a `Ping` so the dispatcher is polled again and sees the shutdown flag.
+/// - Assert the server returns `Ok(())` within one second.
+/// - Decode the server output and assert it contains the stream 1 response headers and a
+///   `GoAway` with `Reason::NO_ERROR` and last stream 1.
+#[ntex::test]
+async fn server_run_disconnects_on_shutdown() {
+    let (io, peer) = IoTest::create();
+    io.remote_buffer_cap(1024 * 1024);
+    peer.remote_buffer_cap(1024 * 1024);
+
+    // the shutdown flag is per thread, every test runs on its own thread
+    let server = Server::new(async |msg: Message| {
+        if let MessageKind::Headers { .. } = msg.kind {
+            ServiceConfig::shutdown();
+            msg.stream()
+                .send_response(StatusCode::OK, HeaderMap::new(), true)
+                .unwrap();
+        }
+        Ok::<_, ()>(())
+    });
+
+    let codec = Codec::default();
+    let mut buf = BytePages::default();
+    let pseudo = frame::PseudoHeaders {
+        method: Some(Method::GET),
+        scheme: Some("http".into()),
+        authority: Some("localhost".into()),
+        path: Some("/".into()),
+        ..Default::default()
+    };
+    codec.encode(frame::Settings::default().into(), &mut buf).unwrap();
+    let hdrs = frame::Headers::new(1.into(), pseudo, HeaderMap::new(), true);
+    codec.encode(hdrs.into(), &mut buf).unwrap();
+    peer.write(PREFACE);
+    peer.write(buf.freeze());
+    let (tx, rx) = ntex::channel::oneshot::channel();
+    ntex::rt::spawn(async move {
+        let _ = tx.send(server.run(Io::new(io, SharedCfg::default())).await);
+    });
+    ntex::time::sleep(Millis(100)).await;
+
+    // the flag is checked when the dispatcher is polled, a ping wakes it
+    let mut buf = BytePages::default();
+    codec.encode(frame::Ping::new([0; 8]).into(), &mut buf).unwrap();
+    peer.write(buf.freeze());
+
+    ntex::time::timeout(Millis(1_000), rx)
+        .await
+        .expect("server did not stop")
+        .unwrap()
+        .unwrap();
+
+    let mut buf = BytesMut::copy_from_slice(peer.read_any());
+    let mut frames = Vec::new();
+    while let Some(frm) = codec.decode(&mut buf).unwrap() {
+        frames.push(frm);
+    }
+    assert!(
+        frames.iter().any(|frm| matches!(
+            frm,
+            frame::Frame::Headers(hdrs)
+                if hdrs.stream_id() == 1 && hdrs.pseudo().status == Some(StatusCode::OK)
+        )),
+        "{frames:?}"
+    );
+    assert!(
+        frames.iter().any(|frm| matches!(
+            frm,
+            frame::Frame::GoAway(frm)
+                if frm.reason() == frame::Reason::NO_ERROR && frm.last_stream_id() == 1
+        )),
+        "{frames:?}"
+    );
 }
 
 /// STATEMENT: `handle_one` rejects an invalid connection preface before processing requests.

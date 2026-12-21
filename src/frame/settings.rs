@@ -4,11 +4,13 @@ use ntex_bytes::{BytePages, PageWriter};
 
 use crate::frame::{Frame, FrameError, FrameSize, Head, Kind, StreamId, util};
 
-/// HTTP/2 SETTINGS frame.
+/// A `SETTINGS` frame (RFC 9113 §6.5).
+///
+/// Each setting is optional; an unset setting is not sent. When a received frame repeats a
+/// setting, its getter returns the last value.
 #[derive(Copy, Clone, Default, Eq, PartialEq)]
 pub struct Settings {
     flags: SettingsFlags,
-    // Fields
     header_table_size: Option<u32>,
     enable_push: Option<u32>,
     max_concurrent_streams: Option<u32>,
@@ -16,17 +18,14 @@ pub struct Settings {
     max_frame_size: Option<u32>,
     max_header_list_size: Option<u32>,
     enable_connect_protocol: Option<u32>,
-    // Values replaced by a later value of the same setting in the frame, set
-    // only when they differ from the last value (RFC 9113 §6.5.3)
+    // Earlier values of a repeated setting that still take effect, because values apply in
+    // order (RFC 9113 §6.5.3). Set only when they differ from the last value.
     min_header_table_size: Option<u32>,
     max_initial_window_size: Option<u32>,
     replaced_enable_push: bool,
 }
 
-/// An enum that lists all valid settings that can be sent in a SETTINGS
-/// frame.
-///
-/// Each setting has a value that is a 32 bit unsigned integer (6.5.1.).
+/// A supported setting and its 32-bit value (RFC 9113 §6.5.1).
 #[derive(Copy, Clone, Debug)]
 pub(super) enum Setting {
     HeaderTableSize(u32),
@@ -38,32 +37,32 @@ pub(super) enum Setting {
     EnableConnectProtocol(u32),
 }
 
-/// Flags carried by a SETTINGS frame.
+/// Flags carried by a `SETTINGS` frame.
 #[derive(Copy, Clone, Eq, PartialEq, Default)]
 pub struct SettingsFlags(u8);
 
 const ACK: u8 = 0x1;
 const ALL: u8 = ACK;
 
-/// The default value of `SETTINGS_HEADER_TABLE_SIZE`
+/// Default `SETTINGS_HEADER_TABLE_SIZE`.
 pub const DEFAULT_SETTINGS_HEADER_TABLE_SIZE: usize = 4_096;
 
-/// The default value of `SETTINGS_INITIAL_WINDOW_SIZE`
+/// Default `SETTINGS_INITIAL_WINDOW_SIZE`.
 pub const DEFAULT_INITIAL_WINDOW_SIZE: i32 = 65_535;
 
-/// The default value of `MAX_FRAME_SIZE`
+/// Default `SETTINGS_MAX_FRAME_SIZE`, also its smallest allowed value.
 pub const DEFAULT_MAX_FRAME_SIZE: FrameSize = 16_384;
 
-/// `INITIAL_WINDOW_SIZE` upper bound
+/// Largest allowed `SETTINGS_INITIAL_WINDOW_SIZE`, 2^31 - 1.
 pub const MAX_INITIAL_WINDOW_SIZE: usize = (1 << 31) - 1;
 
-/// `MAX_FRAME_SIZE` upper bound
+/// Largest allowed `SETTINGS_MAX_FRAME_SIZE`, 2^24 - 1.
 pub const MAX_MAX_FRAME_SIZE: FrameSize = (1 << 24) - 1;
 
 // ===== impl Settings =====
 
 impl Settings {
-    /// Creates a SETTINGS acknowledgment frame.
+    /// Creates a `SETTINGS` acknowledgment.
     pub fn ack() -> Settings {
         Settings {
             flags: SettingsFlags::ack(),
@@ -71,38 +70,40 @@ impl Settings {
         }
     }
 
-    /// Returns `true` if this is a SETTINGS acknowledgment.
+    /// Returns `true` if this is a `SETTINGS` acknowledgment.
     pub fn is_ack(&self) -> bool {
         self.flags.is_ack()
     }
 
-    /// Returns the advertised initial stream window size.
+    /// Returns `SETTINGS_INITIAL_WINDOW_SIZE`, the initial stream window size.
     #[allow(clippy::cast_possible_wrap)]
     pub fn initial_window_size(&self) -> Option<i32> {
         self.initial_window_size.map(|v| v as i32)
     }
 
-    /// Sets the advertised initial stream window size.
+    /// Sets `SETTINGS_INITIAL_WINDOW_SIZE`.
+    ///
+    /// Values above [`MAX_INITIAL_WINDOW_SIZE`] are not checked; the peer rejects them.
     pub fn set_initial_window_size(&mut self, size: Option<u32>) {
         self.initial_window_size = size;
     }
 
-    /// Returns the advertised maximum concurrent stream count.
+    /// Returns `SETTINGS_MAX_CONCURRENT_STREAMS`.
     pub fn max_concurrent_streams(&self) -> Option<u32> {
         self.max_concurrent_streams
     }
 
-    /// Sets the advertised maximum concurrent stream count.
+    /// Sets `SETTINGS_MAX_CONCURRENT_STREAMS`.
     pub fn set_max_concurrent_streams(&mut self, max: Option<u32>) {
         self.max_concurrent_streams = max;
     }
 
-    /// Returns the advertised maximum frame size.
+    /// Returns `SETTINGS_MAX_FRAME_SIZE`.
     pub fn max_frame_size(&self) -> Option<u32> {
         self.max_frame_size
     }
 
-    /// Sets the advertised maximum frame size.
+    /// Sets `SETTINGS_MAX_FRAME_SIZE`.
     ///
     /// # Panics
     ///
@@ -112,53 +113,58 @@ impl Settings {
         self.max_frame_size = Some(size);
     }
 
-    /// Returns the advertised maximum header-list size.
+    /// Returns `SETTINGS_MAX_HEADER_LIST_SIZE`.
     pub fn max_header_list_size(&self) -> Option<u32> {
         self.max_header_list_size
     }
 
-    /// Sets the advertised maximum header-list size.
+    /// Sets `SETTINGS_MAX_HEADER_LIST_SIZE`.
     pub fn set_max_header_list_size(&mut self, size: Option<u32>) {
         self.max_header_list_size = size;
     }
 
-    /// Returns whether server push is enabled, if explicitly configured.
+    /// Returns whether `SETTINGS_ENABLE_PUSH` enables server push, if set.
     pub fn is_push_enabled(&self) -> Option<bool> {
         self.enable_push.map(|val| val != 0)
     }
 
-    /// Enables or disables server push.
+    /// Sets `SETTINGS_ENABLE_PUSH`.
     pub fn set_enable_push(&mut self, enable: bool) {
         self.enable_push = Some(u32::from(enable));
     }
 
-    /// Returns whether extended CONNECT is enabled, if explicitly configured.
+    /// Returns whether `SETTINGS_ENABLE_CONNECT_PROTOCOL` enables extended CONNECT
+    /// (RFC 8441), if set.
     pub fn is_extended_connect_protocol_enabled(&self) -> Option<bool> {
         self.enable_connect_protocol.map(|val| val != 0)
     }
 
-    /// Sets the extended CONNECT setting.
+    /// Sets `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441).
+    ///
+    /// Only 0 and 1 are valid; other values are not checked.
     pub fn set_enable_connect_protocol(&mut self, val: Option<u32>) {
         self.enable_connect_protocol = val;
     }
 
-    /// Returns the advertised HPACK header table size.
+    /// Returns `SETTINGS_HEADER_TABLE_SIZE`, the HPACK dynamic table size.
     pub fn header_table_size(&self) -> Option<u32> {
         self.header_table_size
     }
 
-    /// Returns the smallest `HEADER_TABLE_SIZE` of the frame, if smaller than the last value.
+    /// Returns the smallest `SETTINGS_HEADER_TABLE_SIZE` of the frame, if smaller than the
+    /// last value.
     pub(crate) fn min_header_table_size(&self) -> Option<u32> {
         self.min_header_table_size
     }
 
-    /// Returns the largest `INITIAL_WINDOW_SIZE` of the frame, if larger than the last value.
+    /// Returns the largest `SETTINGS_INITIAL_WINDOW_SIZE` of the frame, if larger than the
+    /// last value.
     #[allow(clippy::cast_possible_wrap)]
     pub(crate) fn max_initial_window_size(&self) -> Option<i32> {
         self.max_initial_window_size.map(|v| v as i32)
     }
 
-    /// Returns `true` if any `ENABLE_PUSH` value of the frame enables push.
+    /// Returns `true` if any `SETTINGS_ENABLE_PUSH` value of the frame enables push.
     pub(crate) fn has_enable_push(&self) -> bool {
         self.enable_push == Some(1) || self.replaced_enable_push
     }
@@ -170,6 +176,16 @@ impl Settings {
     */
 
     /// Parses a `SETTINGS` frame payload.
+    ///
+    /// Unknown settings are ignored (RFC 9113 §6.5.2). Fails with:
+    /// - [`FrameError::InvalidStreamId`] if the stream ID is not zero;
+    /// - [`FrameError::InvalidPayloadAckSettings`] if an acknowledgment has a payload;
+    /// - [`FrameError::InvalidPayloadLength`] if the length is not a multiple of 6;
+    /// - [`FrameError::InvalidSettingValue`] if `SETTINGS_ENABLE_PUSH` or
+    ///   `SETTINGS_ENABLE_CONNECT_PROTOCOL` is not 0 or 1, or `SETTINGS_MAX_FRAME_SIZE` is out
+    ///   of range;
+    /// - [`FrameError::InvalidInitialWindowSize`] if `SETTINGS_INITIAL_WINDOW_SIZE` is above
+    ///   [`MAX_INITIAL_WINDOW_SIZE`].
     pub fn load(head: Head, payload: &[u8]) -> Result<Settings, FrameError> {
         debug_assert_eq!(head.kind(), crate::frame::Kind::Settings);
 
@@ -177,20 +193,16 @@ impl Settings {
             return Err(FrameError::InvalidStreamId);
         }
 
-        // Load the flag
         let flag = SettingsFlags::load(head.flag());
 
         if flag.is_ack() {
-            // Ensure that the payload is empty
             if !payload.is_empty() {
                 return Err(FrameError::InvalidPayloadAckSettings);
             }
-
-            // Return the ACK frame
             return Ok(Settings::ack());
         }
 
-        // Ensure the payload length is correct, each setting is 6 bytes long.
+        // Each setting is 6 bytes
         if !payload.len().is_multiple_of(6) {
             log::debug!("invalid settings payload length; len={:?}", payload.len());
             return Err(FrameError::InvalidPayloadLength);
@@ -199,7 +211,7 @@ impl Settings {
         let mut settings = Settings::default();
         debug_assert!(!settings.flags.is_ack());
 
-        // a setting can repeat, its values apply in order (RFC 9113 §6.5.3)
+        // A setting can repeat; its values apply in order (RFC 9113 §6.5.3)
         let mut min_table_size = u32::MAX;
         let mut max_window_size = 0;
         let mut push = false;
@@ -251,7 +263,8 @@ impl Settings {
             }
         }
 
-        // frames without changed repeats stay equal to built settings
+        // Set only when needed, so a frame without such repeats equals one built with the
+        // setters
         if settings.header_table_size.is_some_and(|v| min_table_size < v) {
             settings.min_header_table_size = Some(min_table_size);
         }
@@ -273,13 +286,11 @@ impl Settings {
     pub fn encode(self, dst: &mut BytePages) {
         log::trace!("encoding SETTINGS; len={self:?}");
 
-        // Create & encode an appropriate frame head
         let head = Head::new(Kind::Settings, self.flags.into(), StreamId::zero());
         let payload_len = self.payload_len();
         let mut writer = dst.writer();
         writer.extend_from_slice(&head.to_bytes(payload_len));
 
-        // Encode the settings
         self.for_each(|setting| {
             log::trace!("encoding setting; val={setting:?}");
             setting.encode(&mut writer);
@@ -359,9 +370,8 @@ impl fmt::Debug for Settings {
 // ===== impl Setting =====
 
 impl Setting {
-    /// Creates a new `Setting` with the correct variant corresponding to the
-    /// given setting id, based on the settings IDs defined in section
-    /// 6.5.2.
+    /// Maps a setting id (RFC 9113 §6.5.2, RFC 8441 §3) to a `Setting`; unknown ids
+    /// return `None`.
     pub(super) const fn from_id(id: u16, val: u32) -> Option<Setting> {
         match id {
             1 => Some(Setting::HeaderTableSize(val)),
@@ -375,16 +385,11 @@ impl Setting {
         }
     }
 
-    /// Creates a new `Setting` by parsing the given buffer of 6 bytes, which
-    /// contains the raw byte representation of the setting, according to the
-    /// "SETTINGS format" defined in section 6.5.1.
-    ///
-    /// The `raw` parameter should have length at least 6 bytes, since the
-    /// length of the raw setting is exactly 6 bytes.
+    /// Parses a 6-byte setting (RFC 9113 §6.5.1); unknown ids return `None`.
     ///
     /// # Panics
     ///
-    /// If given a buffer shorter than 6 bytes, the function will panic.
+    /// Panics if `raw` is shorter than 6 bytes.
     fn load(raw: &[u8]) -> Option<Setting> {
         let id: u16 = (u16::from(raw[0]) << 8) | u16::from(raw[1]);
         let val: u32 = unpack_octets_4!(raw, 2, u32);
