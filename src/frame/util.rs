@@ -3,32 +3,21 @@ use std::fmt;
 
 use super::FrameError;
 
-/// Strip padding from the given payload.
+/// Strips the pad length field and the padding from the payload of a padded frame.
 ///
-/// It is assumed that the frame had the padded flag set. This means that the
-/// first byte is the length of the padding with that many
-/// 0 bytes expected to follow the actual payload.
-///
-/// # Returns
-///
-/// A slice of the given payload where the actual one is found and the length
-/// of the padding.
-///
-/// If the padded payload is invalid (e.g. the length of the padding is equal
-/// to the total length), returns `None`.
+/// Returns the padding length. The padding content is not checked. Fails with
+/// [`FrameError::TooMuchPadding`] if the payload is empty or the padding is not shorter than
+/// the payload (RFC 9113 §6.1).
 pub(super) fn strip_padding(payload: &mut Bytes) -> Result<u8, FrameError> {
     let payload_len = payload.len();
     if payload_len == 0 {
-        // If this is the case, the frame is invalid as no padding length can be
-        // extracted, even though the frame should be padded.
+        // No pad length field
         return Err(FrameError::TooMuchPadding);
     }
 
     let pad_len = payload[0] as usize;
 
     if pad_len >= payload_len {
-        // This is invalid: the padding length MUST be less than the
-        // total frame size.
         return Err(FrameError::TooMuchPadding);
     }
 
@@ -38,6 +27,7 @@ pub(super) fn strip_padding(payload: &mut Bytes) -> Result<u8, FrameError> {
     Ok(pad_len as u8)
 }
 
+/// Starts formatting flag bits as `(0x5: NAME | NAME)`.
 pub(super) fn debug_flags<'a, 'f: 'a>(fmt: &'a mut fmt::Formatter<'f>, bits: u8) -> DebugFlags<'a, 'f> {
     let result = write!(fmt, "({bits:#x}");
     DebugFlags {

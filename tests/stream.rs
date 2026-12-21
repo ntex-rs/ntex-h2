@@ -375,6 +375,42 @@ async fn response_trailers() {
     assert!(!client.is_closed());
 }
 
+/// STATEMENT: Response trailers reject each request pseudo-header and name it in the error
+/// (RFC 9113 §8.1).
+///
+/// HOW:
+/// - For each of method, scheme, authority, path, and protocol, send a response with a body
+///   on a new stream, then trailers that contain only that pseudo-header.
+/// - Assert `StreamError::UnexpectedPseudo` names the header, the stream receives
+///   `Reason::PROTOCOL_ERROR`, and the client stays open.
+#[ntex::test]
+async fn response_trailers_with_request_pseudo_headers() {
+    type SetPseudo = fn(&mut frame::PseudoHeaders);
+    let cases: [(&str, SetPseudo); 5] = [
+        ("method", |p| p.method = Some(Method::GET)),
+        ("scheme", |p| p.scheme = Some("http".into())),
+        ("authority", |p| p.authority = Some("localhost".into())),
+        ("path", |p| p.path = Some("/".into())),
+        ("protocol", |p| {
+            p.protocol = Some(frame::Protocol::from_static("websocket"))
+        }),
+    ];
+
+    let (client, srv) = client().await;
+    for (id, (name, set)) in (1..).step_by(2).zip(cases) {
+        let (_snd, rcv) = request(&client, Method::GET, true).await;
+        srv.response(id, HeaderMap::new(), false);
+        srv.data(id, "body", false);
+        let mut pseudo = frame::PseudoHeaders::default();
+        set(&mut pseudo);
+        srv.headers(id, pseudo, HeaderMap::new(), true);
+
+        assert_eq!(stream_error(&rcv).await, StreamError::UnexpectedPseudo(name));
+        assert_eq!(srv.reset(id).await, Reason::PROTOCOL_ERROR);
+        assert!(!client.is_closed());
+    }
+}
+
 /// STATEMENT: Invalid stream-level `WindowUpdate` frames reset only the affected stream.
 ///
 /// HOW:
@@ -1048,6 +1084,75 @@ async fn settings_ack_with_tiny_window_skips_zero_update() {
         assert_eq!(updates, [1], "{window}");
         assert!(!client.is_closed());
     }
+}
+
+/// STATEMENT: When the settings acknowledgment shrinks the window of an early stream whose
+/// received data was already consumed, the client sends a stream `WindowUpdate` that refills
+/// the configured window.
+///
+/// HOW:
+/// - Configure an initial window of 1,000, open a stream before acknowledgment, and receive and
+///   consume 500 bytes.
+/// - Assert no stream `WindowUpdate` is sent yet, because the default window is still above the
+///   configured window.
+/// - Acknowledge settings and assert the only stream `WindowUpdate` has an increment of 500.
+/// - Send 1,000 more bytes, which the peer can send only with the refilled window, and assert
+///   they all arrive, stream 1 is not reset, and the client stays open.
+#[ntex::test]
+async fn settings_ack_with_smaller_window_refills_consumed_data() {
+    let (cli, srv) = IoTest::create();
+    cli.remote_buffer_cap(1024 * 1024);
+    srv.remote_buffer_cap(1024 * 1024);
+    let cfg = SharedCfg::new("CLI")
+        .add(ntex_h2::ServiceConfig::new().set_initial_window_size(1_000))
+        .build();
+    let client = SimpleClient::new(Io::new(cli, cfg), false, "localhost".into());
+    let srv = RawServer {
+        io: srv,
+        codec: Codec::default(),
+        buf: RefCell::new(BytesMut::new()),
+    };
+    srv.send(frame::Settings::default());
+    sleep(Millis(20)).await;
+    let preface = srv.io.read_any();
+    srv.buf.borrow_mut().extend_from_slice(&preface[24..]);
+
+    let (_snd, rcv) = request(&client, Method::POST, false).await;
+    srv.response(1, HeaderMap::new(), false);
+    srv.send(frame::Data::new(1.into(), Bytes::from(vec![0u8; 500])));
+    assert!(matches!(next(&rcv).await, MessageKind::Headers { .. }));
+    let MessageKind::Data(data, cap) = next(&rcv).await else {
+        panic!("expected data")
+    };
+    assert_eq!(data.len(), 500);
+    cap.consume(500);
+    let stream_updates = |frames: Vec<Frame>| -> Vec<_> {
+        frames
+            .into_iter()
+            .filter_map(|frm| match frm {
+                Frame::WindowUpdate(upd) if upd.stream_id() == 1 => Some(upd.size_increment()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(stream_updates(srv.frames().await).is_empty());
+
+    srv.send(frame::Settings::ack());
+    assert_eq!(stream_updates(srv.frames().await), [500]);
+
+    srv.send(frame::Data::new(1.into(), Bytes::from(vec![0u8; 1_000])));
+    let MessageKind::Data(data, _) = next(&rcv).await else {
+        panic!("expected data")
+    };
+    assert_eq!(data.len(), 1_000);
+    let frames = srv.frames().await;
+    assert!(
+        !frames
+            .iter()
+            .any(|frm| matches!(frm, Frame::Reset(rst) if rst.stream_id() == 1)),
+        "{frames:?}"
+    );
+    assert!(!client.is_closed());
 }
 
 /// STATEMENT: A connection window configured below 65,535 is raised to 65,535, so consumed data

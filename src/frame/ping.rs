@@ -19,12 +19,12 @@ impl Ping {
         Ping { ack: false, payload }
     }
 
-    /// Creates a `PING` response, the payload must match the request.
+    /// Creates a `PING` response; the payload must match the request.
     pub fn pong(payload: Payload) -> Ping {
         Ping { ack: true, payload }
     }
 
-    /// Returns `true` if this is a `PING` response.
+    /// Returns `true` if this is a `PING` response (the `ACK` flag is set).
     pub fn is_ack(&self) -> bool {
         self.ack
     }
@@ -39,20 +39,20 @@ impl Ping {
         self.payload
     }
 
-    /// Builds a `Ping` frame from a raw frame.
+    /// Parses a `PING` frame payload.
+    ///
+    /// Fails with [`FrameError::InvalidStreamId`] if the stream ID is not zero, and with
+    /// [`FrameError::BadFrameSize`] if the payload is not 8 bytes.
     pub fn load(head: Head, bytes: &[u8]) -> Result<Ping, FrameError> {
         debug_assert_eq!(head.kind(), crate::frame::Kind::Ping);
 
-        // PING frames are not associated with any individual stream. If a PING
-        // frame is received with a stream identifier field value other than
-        // 0x0, the recipient MUST respond with a connection error
-        // (Section 5.4.1) of type PROTOCOL_ERROR.
+        // PING is connection-level; any other stream ID is a connection error of type
+        // PROTOCOL_ERROR (RFC 9113 §6.7)
         if !head.stream_id().is_zero() {
             return Err(FrameError::InvalidStreamId);
         }
 
-        // In addition to the frame header, PING frames MUST contain 8 octets of opaque
-        // data in the payload.
+        // Any other length is a connection error of type FRAME_SIZE_ERROR (RFC 9113 §6.7)
         if bytes.len() != 8 {
             return Err(FrameError::BadFrameSize);
         }
@@ -60,11 +60,6 @@ impl Ping {
         let mut payload = [0; 8];
         payload.copy_from_slice(bytes);
 
-        // The PING frame defines the following flags:
-        //
-        // ACK (0x1): When set, bit 0 indicates that this PING frame is a PING
-        //    response. An endpoint MUST set this flag in PING responses. An
-        //    endpoint MUST NOT respond to PING frames containing this flag.
         let ack = head.flag() & ACK_FLAG != 0;
 
         Ok(Ping { ack, payload })

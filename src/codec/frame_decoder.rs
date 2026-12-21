@@ -1,4 +1,4 @@
-//! Split a byte stream into HTTP/2 frames
+//! Splits a byte stream into HTTP/2 frames.
 use std::cell::Cell;
 
 use ntex_bytes::{Bytes, BytesMut};
@@ -8,11 +8,11 @@ use crate::frame::{self, FrameError};
 /// Size of the frame length field
 const LENGTH_FIELD_LEN: usize = 3;
 
-/// Splits HTTP/2 frames, including the 9 byte frame header.
+/// Splits HTTP/2 frames, including the 9-byte frame header.
 #[derive(Debug)]
 pub(super) struct FrameDecoder {
     max_frame_len: Cell<usize>,
-    // Total length of the frame currently being decoded
+    // total length of the frame whose header is already decoded
     pending: Cell<Option<usize>>,
 }
 
@@ -28,7 +28,7 @@ impl FrameDecoder {
         self.max_frame_len.get()
     }
 
-    /// Updates the max frame size, a frame that is already in progress is not affected.
+    /// Updates the max frame size; a frame already in progress is not affected.
     pub(super) fn set_max_frame_length(&self, val: usize) {
         self.max_frame_len.set(val);
     }

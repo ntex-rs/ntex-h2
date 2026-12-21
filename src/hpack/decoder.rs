@@ -13,45 +13,49 @@ const PATH_CACHE_MAX_KEY: usize = 128;
 /// Stateful HPACK header decoder.
 #[derive(Debug)]
 pub struct Decoder {
-    // Protocol indicated that the max table size will update
+    // Limit queued by `queue_size_update`, applied at the next `decode`
     max_size_update: Option<usize>,
+    // Largest size a dynamic table size update may set
     last_max_update: usize,
     table: Table,
     buffer: BytesMut,
     paths: PathCache,
-    /// A decoded pseudo-header value has a control character, space or DEL
+    /// Whether a decoded pseudo-header value has a control character, space or DEL
     invalid_pseudo: bool,
 }
 
-/// Represents all errors that can be encountered while performing the decoding
-/// of an HPACK header set.
+/// Error decoding an HPACK header block.
 #[derive(thiserror::Error, Debug, Copy, Clone, PartialEq, Eq)]
 pub enum DecoderError {
-    /// The encoded header representation is invalid.
+    /// The first byte of a representation is invalid.
     #[error("InvalidRepresentation")]
     InvalidRepresentation,
-    /// An integer uses an invalid prefix.
+    /// An integer prefix size is not between 1 and 8 bits.
     #[error("InvalidIntegerPrefix")]
     InvalidIntegerPrefix,
-    /// A table index is invalid.
+    /// A table index is zero or past the last entry.
     #[error("InvalidTableIndex")]
     InvalidTableIndex,
     /// A Huffman-encoded string is invalid.
     #[error("InvalidHuffmanCode")]
     InvalidHuffmanCode,
-    /// A pseudo-header string is not valid UTF-8.
+    /// A header name or value is invalid.
+    ///
+    /// Returned for a pseudo-header value that is not valid UTF-8, and also for an
+    /// invalid name, value, method or literal-name `:status` value.
     #[error("InvalidUtf8")]
     InvalidUtf8,
-    /// A status pseudo-header is invalid.
+    /// A `:status` value with an indexed name is invalid.
     #[error("InvalidStatusCode")]
     InvalidStatusCode,
-    /// A pseudo-header name is invalid.
+    /// A pseudo-header name is unknown.
     #[error("InvalidPseudoheader")]
     InvalidPseudoheader,
-    /// A dynamic table size update exceeds the configured maximum.
+    /// A dynamic table size update exceeds the allowed maximum or follows a header
+    /// field (RFC 7541 §4.2).
     #[error("InvalidMaxDynamicSize")]
     InvalidMaxDynamicSize,
-    /// An encoded integer overflowed.
+    /// An encoded integer is longer than 5 bytes.
     #[error("IntegerOverflow")]
     IntegerOverflow,
     /// More bytes are required to finish decoding.
@@ -62,7 +66,8 @@ pub enum DecoderError {
 /// Reason an HPACK representation needs more input.
 #[derive(thiserror::Error, Debug, Copy, Clone, PartialEq, Eq)]
 pub enum NeedMore {
-    /// The input ended before a representation was complete.
+    /// The input ended where a string literal should start, or a literal header name is
+    /// empty.
     #[error("Unexpected end of stream")]
     UnexpectedEndOfStream,
     /// The input ended while decoding an integer.
@@ -73,11 +78,11 @@ pub enum NeedMore {
     StringUnderflow,
 }
 
+/// Kind of a header field representation, given by its first byte.
 enum Representation {
-    /// Indexed header field representation
+    /// Indexed header field (RFC 7541 §6.1)
     ///
-    /// An indexed header field representation identifies an entry in either the
-    /// static table or the dynamic table (see Section 2.3).
+    /// Identifies an entry in either the static table or the dynamic table.
     ///
     /// # Header encoding
     ///
@@ -89,13 +94,15 @@ enum Representation {
     /// ```
     Indexed,
 
-    /// Literal Header Field with Incremental Indexing
+    /// Literal header field with incremental indexing (RFC 7541 §6.2.1)
     ///
-    /// A literal header field with incremental indexing representation results
-    /// in appending a header field to the decoded header list and inserting it
-    /// as a new entry into the dynamic table.
+    /// Appends a header field to the decoded header list and inserts it into the
+    /// dynamic table.
     ///
     /// # Header encoding
+    ///
+    /// The diagram shows an indexed name. An index of zero is followed by a literal
+    /// name string.
     ///
     /// ```text
     ///   0   1   2   3   4   5   6   7
@@ -109,13 +116,15 @@ enum Representation {
     /// ```
     LiteralWithIndexing,
 
-    /// Literal Header Field without Indexing
+    /// Literal header field without indexing (RFC 7541 §6.2.2)
     ///
-    /// A literal header field without indexing representation results in
-    /// appending a header field to the decoded header list without altering the
-    /// dynamic table.
+    /// Appends a header field to the decoded header list without altering the dynamic
+    /// table.
     ///
     /// # Header encoding
+    ///
+    /// The diagram shows an indexed name. An index of zero is followed by a literal
+    /// name string.
     ///
     /// ```text
     ///   0   1   2   3   4   5   6   7
@@ -129,12 +138,15 @@ enum Representation {
     /// ```
     LiteralWithoutIndexing,
 
-    /// Literal Header Field Never Indexed
+    /// Literal header field never indexed (RFC 7541 §6.2.3)
     ///
-    /// A literal header field never-indexed representation results in appending
-    /// a header field to the decoded header list without altering the dynamic
-    /// table. Intermediaries MUST use the same representation for encoding this
-    /// header field.
+    /// Appends a header field to the decoded header list without altering the dynamic
+    /// table. Intermediaries must use the same representation when encoding the field.
+    ///
+    /// # Header encoding
+    ///
+    /// The diagram shows an indexed name. An index of zero is followed by a literal
+    /// name string.
     ///
     /// ```text
     ///   0   1   2   3   4   5   6   7
@@ -148,10 +160,9 @@ enum Representation {
     /// ```
     LiteralNeverIndexed,
 
-    /// Dynamic Table Size Update
+    /// Dynamic table size update (RFC 7541 §6.3)
     ///
-    /// A dynamic table size update signals a change to the size of the dynamic
-    /// table.
+    /// Changes the maximum size of the dynamic table.
     ///
     /// # Header encoding
     ///
@@ -164,22 +175,24 @@ enum Representation {
     SizeUpdate,
 }
 
+/// Decoder dynamic table.
 #[derive(Debug)]
 struct Table {
+    // Newest entry first
     entries: VecDeque<Header>,
     size: usize,
     max_size: usize,
-    /// Entries with an invalid pseudo-header value, entries are checked on
-    /// use only while there are any
+    /// Number of entries with an invalid pseudo-header value. Entries are checked on
+    /// use only while it is not zero.
     invalid: usize,
 }
 
 /// Recently decoded `:path` literals, keyed on their encoded octets.
 ///
-/// Encoders such as nghttp2 never index `:path`, so every request repeats the
-/// same literal. A hit skips the Huffman decode, the UTF-8 check and the
-/// allocation. A value is stored once its key repeats, so unique paths only
-/// cost a key copy. Slots are replaced in CLOCK order.
+/// Encoders such as nghttp2 never index `:path`, so a repeated path is sent as the same
+/// literal. A hit skips the Huffman decode, the UTF-8 check and the allocation. A value
+/// is stored once its key repeats, so unique paths only cost a key copy. Slots are
+/// replaced in CLOCK order.
 #[derive(Debug, Default)]
 struct PathCache {
     slots: [PathSlot; PATH_CACHE_SLOTS],
@@ -188,18 +201,19 @@ struct PathCache {
 
 #[derive(Debug, Default)]
 struct PathSlot {
-    /// `key_tag` of the key, rejects most mismatches without comparing keys
+    /// `key_tag` of the key; rejects most mismatches without comparing keys
     tag: u64,
     /// Encoded string, including the Huffman flag and the length prefix
     key: Vec<u8>,
     /// Decoded value, set once the key repeats
     value: Option<ByteString>,
+    /// CLOCK reference bit
     referenced: bool,
 }
 
 enum PathLookup {
     Hit(ByteString),
-    /// The key was seen once, its value is not stored yet
+    /// The key is in this slot, but its value is not stored yet
     Seen(usize),
     Miss,
 }
@@ -207,6 +221,7 @@ enum PathLookup {
 /// Read position within the header block being decoded.
 struct Input<'a> {
     src: &'a Bytes,
+    /// `src` as a slice
     data: &'a [u8],
     pos: usize,
     /// End of the last fully decoded representation
@@ -217,6 +232,8 @@ struct Input<'a> {
 
 impl Decoder {
     /// Creates a decoder with the specified maximum dynamic table size.
+    ///
+    /// Size updates from the peer may not exceed it.
     pub fn new(size: usize) -> Decoder {
         Decoder {
             max_size_update: None,
@@ -230,7 +247,7 @@ impl Decoder {
 
     /// Releases the dynamic table, the decoding buffer and the `:path` cache.
     ///
-    /// The peer's table state is lost, the decoder must not be used for the
+    /// The table no longer matches the peer's, so the decoder must not be used for the
     /// same connection afterwards.
     pub(crate) fn release(&mut self) {
         self.max_size_update = None;
@@ -256,7 +273,10 @@ impl Decoder {
         (self.table.size(), self.buffer.capacity())
     }
 
-    /// Queues a maximum dynamic table size update.
+    /// Sets the largest size that dynamic table size updates may set.
+    ///
+    /// The limit applies from the next `decode` call. Repeated calls before it keep the
+    /// largest size.
     #[allow(dead_code)]
     pub fn queue_size_update(&mut self, size: usize) {
         let size = match self.max_size_update {
@@ -269,9 +289,9 @@ impl Decoder {
 
     /// Decodes one HPACK header block and invokes `f` for each header.
     ///
-    /// Decoded representations are removed from `src`. On error `src` starts
-    /// with the representation that failed, so decoding can be resumed once
-    /// more data is available.
+    /// Decoded representations are removed from `src`, and their headers are passed to
+    /// `f` even if a later one fails. On error `src` starts with the representation that
+    /// failed, so decoding can be resumed once more data is available.
     pub fn decode<F>(&mut self, src: &mut Bytes, f: F) -> Result<(), DecoderError>
     where
         F: FnMut(Header),
@@ -300,9 +320,7 @@ impl Decoder {
         let mut can_resize = true;
 
         while let Some(ty) = src.peek() {
-            // At this point we are always at the beginning of the next block
-            // within the HPACK data. The type of the block can always be
-            // determined from the first byte.
+            // Each representation starts here, and its first byte gives its type
             match Representation::load(ty)? {
                 Representation::Indexed => {
                     // tracing::trace!(rem = src.remaining(), kind = %"Indexed");
@@ -316,8 +334,7 @@ impl Decoder {
                     can_resize = false;
                     let entry = self.decode_literal(src, true, true)?;
 
-                    // Insert the header into the table, its value can be
-                    // invalid only if the block has an invalid one
+                    // The value can be invalid only if `invalid_pseudo` is set
                     self.table.insert(entry.clone(), self.invalid_pseudo);
                     src.commit();
 
@@ -347,7 +364,6 @@ impl Decoder {
                         return Err(DecoderError::InvalidMaxDynamicSize);
                     }
 
-                    // Handle the dynamic table size update
                     self.process_size_update(src)?;
                     src.commit();
                 }
@@ -386,9 +402,8 @@ impl Decoder {
         // Extract the table index for the name, or 0 if not indexed
         let table_idx = decode_int(buf, prefix)?;
 
-        // First, read the header name
         if table_idx == 0 {
-            // Read the name as a literal
+            // Literal name
             let name = self.decode_string(buf)?;
             let value = self.decode_string(buf)?;
             Header::decode(&name, value, &mut self.invalid_pseudo)
@@ -396,7 +411,7 @@ impl Decoder {
             // static `:path` name
             self.decode_path(buf)
         } else {
-            // validate the index before reading the value
+            // Validate the index before reading the value
             self.table.check_index(table_idx)?;
             let value = self.decode_string(buf)?;
 
@@ -423,7 +438,7 @@ impl Decoder {
             return Ok(Header::Path(value));
         }
 
-        // Only valid values are cached, a hit is not checked again
+        // Only valid values are cached, so a hit needs no check
         let mut invalid = false;
         let value = pseudo_value(self.string_value(buf, huff, range)?, &mut invalid)?;
         if invalid {
@@ -476,8 +491,8 @@ impl Representation {
         const SIZE_UPDATE_MASK: u8 = 0b1110_0000;
         const SIZE_UPDATE: u8 = 0b0010_0000;
 
-        // TODO: What did I even write here?
-
+        // `LITERAL_WITHOUT_INDEXING` is the mask of the 4-bit patterns. Every byte
+        // matches one representation.
         if byte & INDEXED == INDEXED {
             Ok(Representation::Indexed)
         } else if byte & LITERAL_WITH_INDEXING == LITERAL_WITH_INDEXING {
@@ -525,19 +540,17 @@ fn decode_int(buf: &mut Input<'_>, prefix_size: u8) -> Result<usize, DecoderErro
 #[cold]
 #[inline(never)]
 fn decode_int_multi(buf: &mut Input<'_>, mut ret: usize) -> Result<usize, DecoderError> {
-    // The octet limit is chosen such that the maximum allowed *value* can
-    // never overflow an unsigned 32-bit integer. The maximum value of any
-    // integer that can be encoded with 5 octets is ~2^28
+    // The limit keeps any value below 2^32: 5 octets, including the prefix octet,
+    // encode values up to about 2^28
     const MAX_BYTES: usize = 5;
     const VARINT_MASK: u8 = 0b0111_1111;
     const VARINT_FLAG: u8 = 0b1000_0000;
 
-    // The total number of bytes used to represent the int. The first byte was
-    // the prefix, so start at 1.
+    // Octets read so far, including the prefix octet
     let mut bytes = 1;
 
-    // The rest of the int is stored as a varint -- 7 bits for the value and 1
-    // bit to indicate if it is the last byte.
+    // Each continuation octet holds 7 value bits, least significant first, and a
+    // flag that is set on all octets but the last
     let mut shift = 0;
 
     while let Some(b) = buf.read_u8() {
@@ -550,7 +563,7 @@ fn decode_int_multi(buf: &mut Input<'_>, mut ret: usize) -> Result<usize, Decode
         }
 
         if bytes == MAX_BYTES {
-            // The spec requires that this situation is an error
+            // RFC 7541 §5.1 requires integers beyond implementation limits to fail
             return Err(DecoderError::IntegerOverflow);
         }
     }
@@ -600,13 +613,12 @@ impl<'a> Input<'a> {
 fn read_string(buf: &mut Input<'_>) -> Result<(bool, Range<usize>), DecoderError> {
     const HUFF_FLAG: u8 = 0b1000_0000;
 
-    // The first bit in the first byte contains the huffman encoded flag.
+    // The first bit of the first byte is the Huffman flag
     let huff = match buf.peek() {
         Some(hdr) => (hdr & HUFF_FLAG) == HUFF_FLAG,
         None => return Err(DecoderError::NeedMore(NeedMore::UnexpectedEndOfStream)),
     };
 
-    // Decode the string length using 7 bit prefix
     let len = decode_int(buf, 7)?;
 
     if len > buf.remaining() {
@@ -619,8 +631,9 @@ fn read_string(buf: &mut Input<'_>) -> Result<(bool, Range<usize>), DecoderError
     Ok((huff, start..buf.pos))
 }
 
-/// Combines the length and the last 8 octets of a `:path` key, where paths
-/// that share a prefix differ.
+/// Combines the length and the last 8 octets of a `:path` key.
+///
+/// Paths that share a prefix usually differ at the end.
 #[inline]
 fn key_tag(key: &[u8]) -> u64 {
     let mut tail = [0; 8];
@@ -693,14 +706,11 @@ impl Table {
         self.size
     }
 
-    /// Visits the entry at the given index, `invalid` is set if the entry has
-    /// an invalid pseudo-header value.
+    /// Passes the entry at `index` to `f`.
     ///
-    /// The table is 1-indexed and constructed in such a way that the first
-    /// entries belong to the static table, followed by entries in the dynamic
-    /// table. They are merged into a single index address space, though.
-    ///
-    /// This follows [HPACK section 2.3.3].
+    /// Sets `invalid` if the entry has an invalid pseudo-header value. Indices 1 to 61
+    /// address the static table and higher ones the dynamic table, newest first
+    /// ([HPACK section 2.3.3]).
     ///
     /// [HPACK section 2.3.3]: https://www.rfc-editor.org/rfc/rfc7541#section-2.3.3
     #[inline]
@@ -736,8 +746,9 @@ impl Table {
         }
     }
 
-    /// Combines the name of the entry at `index` with `value`, without
-    /// cloning the stored value, `invalid` is set for an invalid pseudo-header value.
+    /// Combines the name of the entry at `index` with `value`.
+    ///
+    /// The stored value is not cloned. Sets `invalid` for an invalid pseudo-header value.
     fn get_with_value(
         &self,
         index: usize,
@@ -758,7 +769,10 @@ impl Table {
         }
     }
 
-    /// Inserts an entry, its value is checked only if `may_be_invalid` is set.
+    /// Inserts an entry, evicting the oldest entries to make room.
+    ///
+    /// An entry larger than the maximum table size empties the table and is not inserted
+    /// (RFC 7541 §4.4). The value is checked only if `may_be_invalid` is set.
     fn insert(&mut self, entry: Header, may_be_invalid: bool) {
         let len = entry.len();
 
@@ -770,17 +784,18 @@ impl Table {
                 self.invalid += 1;
             }
 
-            // Track the entry, the copy does not pin the read buffer
+            // Detach the entry so it does not retain the frame or the decoding buffer
             self.entries.push_front(entry.detach());
         }
     }
 
+    /// Sets the maximum table size and evicts the entries that no longer fit.
     fn set_max_size(&mut self, size: usize) {
         self.max_size = size;
-        // Make the table size fit within the new constraints.
         self.consolidate();
     }
 
+    /// Evicts the oldest entries until `size` more bytes fit or the table is empty.
     fn reserve(&mut self, size: usize) {
         while self.size + size > self.max_size {
             match self.entries.pop_back() {
@@ -793,11 +808,11 @@ impl Table {
         }
     }
 
+    /// Evicts the oldest entries until the table fits its maximum size.
     fn consolidate(&mut self) {
         while self.size > self.max_size {
             let Some(last) = self.entries.pop_back() else {
-                // Can never happen as the size of the table must reach
-                // 0 by the time we've exhausted all elements.
+                // Unreachable: the size reaches 0 once all entries are evicted
                 panic!("Size of table != 0, but no headers left!");
             };
 
@@ -853,7 +868,9 @@ impl From<compat::InvalidStatusCode> for DecoderError {
     }
 }
 
-/// Get an entry from the static table
+/// Returns the static table entry at `idx` (RFC 7541 Appendix A).
+///
+/// Panics if `idx` is not in `1..=61`.
 pub(super) fn get_static(idx: usize) -> Header {
     use ntex_http::header::HeaderValue;
 
@@ -1601,6 +1618,191 @@ mod test {
                 assert_eq!(value, "bar");
             }
             _ => panic!(),
+        }
+    }
+
+    /// STATEMENT: Repeated `queue_size_update` calls keep the largest limit, and the next
+    /// `decode` enforces it on dynamic table size updates.
+    ///
+    /// HOW:
+    /// - Check that `Decoder::new(100)` rejects an update to 300 with `InvalidMaxDynamicSize`.
+    /// - Queue limits of 300 then 200, decode an update to 300 and check that the table
+    ///   maximum is 300.
+    /// - Check that an update to 301 fails with `InvalidMaxDynamicSize`.
+    #[test]
+    fn queued_size_updates_keep_the_largest() {
+        // 5-bit prefix: 31, then 300 - 31 = 269 = 0x0d + (2 << 7)
+        const UPDATE_300: &[u8] = &[0x3f, 0x8d, 0x02];
+        const UPDATE_301: &[u8] = &[0x3f, 0x8e, 0x02];
+        let update =
+            |de: &mut Decoder, block: &[u8]| de.decode(&mut Bytes::copy_from_slice(block), |_| {});
+
+        let mut de = Decoder::new(100);
+        assert_eq!(
+            update(&mut de, UPDATE_300),
+            Err(DecoderError::InvalidMaxDynamicSize)
+        );
+
+        de.queue_size_update(300);
+        de.queue_size_update(200);
+        assert_eq!(update(&mut de, UPDATE_300), Ok(()));
+        assert_eq!(de.table.max_size, 300);
+        assert_eq!(
+            update(&mut de, UPDATE_301),
+            Err(DecoderError::InvalidMaxDynamicSize)
+        );
+    }
+
+    /// STATEMENT: `decode_int` requests more input when an integer's first byte is missing,
+    /// without consuming anything.
+    ///
+    /// HOW:
+    /// - Decode the one-byte integer 5 with a 7-bit prefix, leaving the `Input` at its end.
+    /// - Call `decode_int` again on it and on an empty `Input`, and check
+    ///   `NeedMore::IntegerUnderflow` and that neither position moved.
+    #[test]
+    fn decode_int_without_first_byte_needs_more() {
+        let src = Bytes::from_static(&[0x05]);
+        let mut input = Input::new(&src);
+        assert_eq!(decode_int(&mut input, 7), Ok(5));
+        let empty = Bytes::new();
+        let mut empty = Input::new(&empty);
+
+        for input in [&mut input, &mut empty] {
+            let pos = input.pos;
+            assert_eq!(
+                decode_int(input, 7),
+                Err(DecoderError::NeedMore(NeedMore::IntegerUnderflow))
+            );
+            assert_eq!(input.pos, pos);
+        }
+    }
+
+    /// STATEMENT: Evicting a dynamic entry with an invalid pseudo-header value lowers the
+    /// invalid-entry count, evicting a valid entry does not, and lookups of a remaining
+    /// invalid entry are still flagged.
+    ///
+    /// HOW:
+    /// - Use a table that holds two 45-byte `:authority` entries and insert `a b`
+    ///   (invalid), `abc`, `c d` (invalid, evicts `a b`) and `xyz` (evicts `abc`), checking
+    ///   `take_invalid_pseudo` after each and that `Table::invalid` stays 1.
+    /// - Reference `c d` by index 63 and check it is flagged.
+    /// - Insert `123`, which evicts `c d`, and check that `Table::invalid` is 0 and that
+    ///   referencing both remaining entries is not flagged.
+    #[test]
+    fn evicting_invalid_pseudo_entry_updates_count() {
+        fn decode(de: &mut Decoder, block: &[u8]) -> bool {
+            de.decode(&mut Bytes::copy_from_slice(block), |_| {}).unwrap();
+            de.take_invalid_pseudo()
+        }
+        // literal with incremental indexing, static `:authority` name
+        let insert = |value: &[u8; 3]| [0x41, 3, value[0], value[1], value[2]];
+
+        let mut de = Decoder::new(2 * 45);
+        for (value, invalid) in [(b"a b", true), (b"abc", false), (b"c d", true), (b"xyz", false)] {
+            assert_eq!(decode(&mut de, &insert(value)), invalid);
+            assert_eq!(de.table.invalid, 1);
+        }
+        assert!(decode(&mut de, &[0xbf]));
+
+        assert!(!decode(&mut de, &insert(b"123")));
+        assert_eq!(de.table.invalid, 0);
+        assert!(!decode(&mut de, &[0xbe, 0xbf]));
+    }
+
+    /// STATEMENT: Literals with an invalid name or value fail with the error the frame layer
+    /// maps to `PROTOCOL_ERROR`, without emitting a header.
+    ///
+    /// HOW:
+    /// - Decode non-indexed literals with a literal name: bad UTF-8 in `:authority`, an
+    ///   invalid field value, an uppercase and an invalid field name, an invalid `:method`,
+    ///   an invalid `:status` and an unknown pseudo-header.
+    /// - Decode non-indexed literals naming static `:method` and `:status` with invalid values.
+    /// - Check each error, `InvalidUtf8` except for `InvalidPseudoheader` and the indexed
+    ///   `:status` name's `InvalidStatusCode`, and that no header was emitted.
+    #[test]
+    fn invalid_literal_headers_are_rejected() {
+        fn literal(name: &[u8], value: &[u8]) -> Vec<u8> {
+            let mut block = vec![0x00, u8::try_from(name.len()).unwrap()];
+            block.extend_from_slice(name);
+            block.push(u8::try_from(value.len()).unwrap());
+            block.extend_from_slice(value);
+            block
+        }
+        fn indexed_name(index: u8, value: &[u8]) -> Vec<u8> {
+            let mut block = vec![index, u8::try_from(value.len()).unwrap()];
+            block.extend_from_slice(value);
+            block
+        }
+
+        let cases = [
+            (
+                "bad UTF-8 :authority",
+                literal(b":authority", b"\xff"),
+                DecoderError::InvalidUtf8,
+            ),
+            ("invalid value", literal(b"x", b"a\nb"), DecoderError::InvalidUtf8),
+            (
+                "uppercase name",
+                literal(b"X-Id", b"a"),
+                DecoderError::InvalidUtf8,
+            ),
+            ("invalid name", literal(b"x y", b"a"), DecoderError::InvalidUtf8),
+            (
+                "invalid :method",
+                literal(b":method", b"G T"),
+                DecoderError::InvalidUtf8,
+            ),
+            (
+                "literal :status",
+                literal(b":status", b"abc"),
+                DecoderError::InvalidUtf8,
+            ),
+            (
+                "unknown pseudo",
+                literal(b":foo", b"a"),
+                DecoderError::InvalidPseudoheader,
+            ),
+            (
+                "indexed :method",
+                indexed_name(2, b"G T"),
+                DecoderError::InvalidUtf8,
+            ),
+            (
+                "indexed :status",
+                indexed_name(8, b"abc"),
+                DecoderError::InvalidStatusCode,
+            ),
+        ];
+        for (label, block, err) in cases {
+            let mut headers = vec![];
+            let res = Decoder::default().decode(&mut Bytes::from(block), |h| headers.push(h));
+            assert_eq!(res, Err(err), "{label}");
+            assert!(headers.is_empty(), "{label}: {headers:?}");
+        }
+    }
+
+    /// STATEMENT: `Name::as_slice` returns the wire name of every pseudo-header, which
+    /// `Header::new` parses back to the same header.
+    ///
+    /// HOW:
+    /// - For a header of each pseudo-header kind, call `Header::new` with
+    ///   `name().as_slice()` and `value_slice()`.
+    /// - Check the result equals the original header.
+    #[test]
+    fn pseudo_header_names_round_trip() {
+        let headers = [
+            Header::Authority(ByteString::from_static("example.com")),
+            Header::Method(Method::PUT),
+            Header::Scheme(ByteString::from_static("https")),
+            Header::Path(ByteString::from_static("/a")),
+            Header::Protocol(ByteString::from_static("websocket")),
+            Header::Status(StatusCode::PARTIAL_CONTENT),
+        ];
+        for header in headers {
+            let name = Bytes::copy_from_slice(header.name().as_slice());
+            let value = Bytes::copy_from_slice(header.value_slice());
+            assert_eq!(Header::new(&name, value), Ok(header));
         }
     }
 }

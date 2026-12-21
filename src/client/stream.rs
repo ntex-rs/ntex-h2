@@ -26,7 +26,7 @@ pub(super) struct Inflight {
     _stream: Stream,
     response: Option<Either<Message, VecDeque<Message>>>,
     waker: LocalWaker,
-    /// The final message is received
+    /// The final message is received, or the stream is reset locally.
     last: bool,
 }
 
@@ -74,10 +74,9 @@ impl Inflight {
 #[derive(Debug)]
 /// Sending half of a client-initiated HTTP/2 stream.
 ///
-/// Dropping an unfinished send stream resets it with [`Reason::CANCEL`].
-/// Sending can continue after the [`RecvStream`] is dropped only if the
-/// response is fully received, dropping it earlier resets the whole stream
-/// with [`Reason::CANCEL`].
+/// Dropping it before its send side is closed resets the stream with [`Reason::CANCEL`].
+/// Sending can continue after the [`RecvStream`] is dropped only if the response is fully
+/// received; dropping it earlier resets the whole stream with [`Reason::CANCEL`].
 pub struct SendStream(StreamRef);
 
 impl Drop for SendStream {
@@ -101,7 +100,7 @@ impl SendStream {
     }
 
     #[inline]
-    /// Returns the connection's shared configuration tag.
+    /// Returns the tag of the transport's shared configuration.
     pub fn tag(&self) -> &'static str {
         self.0.tag()
     }
@@ -113,7 +112,9 @@ impl SendStream {
     }
 
     #[inline]
-    /// Returns the currently available send capacity.
+    /// Returns the currently available stream and connection send capacity.
+    ///
+    /// See [`StreamRef::available_send_capacity`](crate::StreamRef::available_send_capacity).
     pub fn available_send_capacity(&self) -> WindowSize {
         self.0.available_send_capacity()
     }
@@ -121,11 +122,11 @@ impl SendStream {
     #[inline]
     /// Waits until send capacity is available.
     ///
-    /// Fails with [`OperationError::Closed`](crate::OperationError::Closed) if the
-    /// send side is closed, and with
+    /// Fails with [`OperationError::Closed`] if the
+    /// send side is closed. Fails with
     /// [`StreamError::CapacityTimeout`](crate::StreamError::CapacityTimeout)
     /// and resets the stream if capacity is not available within the configured
-    /// capacity timeout.
+    /// capacity timeout. See [`StreamRef::send_capacity`](crate::StreamRef::send_capacity).
     pub async fn send_capacity(&self) -> Result<WindowSize, Error<OperationError>> {
         self.0.send_capacity().await
     }
@@ -133,7 +134,8 @@ impl SendStream {
     #[inline]
     /// Sends payload bytes, waiting for flow-control capacity as needed.
     ///
-    /// See [`StreamRef::send_pages`](crate::StreamRef::send_pages).
+    /// If `eof` is `true`, the last `DATA` frame ends the request. See
+    /// [`StreamRef::send_pages`](crate::StreamRef::send_pages).
     pub fn send_payload<D>(
         &self,
         data: D,
@@ -161,9 +163,9 @@ impl SendStream {
     }
 
     #[inline]
-    /// Sends trailers and closes the local side of the stream.
+    /// Sends trailers and closes the send side of the stream.
     ///
-    /// See [`crate::StreamRef::send_trailers`].
+    /// See [`StreamRef::send_trailers`](crate::StreamRef::send_trailers).
     pub fn send_trailers<H>(&self, map: H) -> Result<(), Error<OperationError>>
     where
         H: Borrow<HeaderMap>,
@@ -173,8 +175,9 @@ impl SendStream {
 
     /// Resets the stream with the specified reason.
     ///
-    /// Returns `true` if the stream state is updated and a `Reset` frame
-    /// has been sent to the peer.
+    /// Returns `true` if the stream state is updated and `RST_STREAM` is sent to the
+    /// peer. If the response is not complete, the [`RecvStream`] then returns `None`
+    /// without a final message.
     #[inline]
     pub fn reset(&self, reason: Reason) -> bool {
         self.0.reset(reason)
@@ -234,7 +237,8 @@ impl SendStream {
 #[derive(Debug)]
 /// Receiving half of a client-initiated HTTP/2 stream.
 ///
-/// Dropping an unfinished receive stream resets it with [`Reason::CANCEL`].
+/// Yields the response as [`Message`]s. Dropping it before the response is fully received
+/// resets the stream with [`Reason::CANCEL`].
 pub struct RecvStream(StreamRef, InflightStorage, Waiter<'static>);
 
 impl RecvStream {
@@ -245,7 +249,7 @@ impl RecvStream {
     }
 
     #[inline]
-    /// Returns the connection's shared configuration tag.
+    /// Returns the tag of the transport's shared configuration.
     pub fn tag(&self) -> &'static str {
         self.0.tag()
     }
@@ -268,18 +272,23 @@ impl RecvStream {
         self.0.disconnect_on_drop();
     }
 
-    /// Waits for the next message from the stream.
+    /// Waits for the next message of the response.
+    ///
+    /// Returns `None` after the final message, or if the stream is reset locally.
     pub async fn recv(&self) -> Option<Message> {
         poll_fn(|cx| self.poll_recv(cx)).await
     }
 
-    /// Checks if the stream is reset locally while the receive side is open.
+    /// Checks if the stream is reset locally while the receive side is open, and marks the
+    /// response as finished if so.
     fn local_close(&self, inflight: &mut Inflight) -> bool {
         inflight.last = self.0.recv_state().is_closed() && self.0.take_local_close().is_some();
         inflight.last
     }
 
-    /// Polls the next message, returning `None` after the receive side closes.
+    /// Polls for the next message of the response.
+    ///
+    /// Returns `None` after the final message, or if the stream is reset locally.
     pub fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Option<Message>> {
         if let Some(inflight) = self.1.0.inflight.borrow_mut().get_mut(&self.0.id()) {
             if let Some(msg) = inflight.pop() {
@@ -288,7 +297,7 @@ impl RecvStream {
                 Poll::Ready(None)
             } else {
                 inflight.waker.register(cx.waker());
-                // woken when the stream closes, only a local reset does not
+                // woken when the stream closes; only a local reset does not
                 // publish the final message
                 while self.2.poll_ready(cx).is_ready() {
                     if self.local_close(inflight) {

@@ -1,9 +1,7 @@
-//! An asynchronous, HTTP/2 server and client implementation.
+//! An asynchronous HTTP/2 server and client.
 //!
-//! This library implements the [HTTP/2] specification. The implementation is
-//! asynchronous and built on [ntex] services and I/O. The implementation
-//! is also decoupled from TCP or TLS details. The user must handle ALPN and
-//! HTTP/1.1 upgrades themselves.
+//! This library implements the [HTTP/2] specification on top of [ntex] services and I/O.
+//! It is decoupled from TCP and TLS details; the user handles ALPN and HTTP/1.1 upgrades.
 //!
 //! # Getting started
 //!
@@ -16,8 +14,8 @@
 //!
 //! # Layout
 //!
-//! The crate is split into [`client`] and [`server`] modules. Types that are
-//! common to both clients and servers are located at the root of the crate.
+//! The crate is split into [`client`] and [`server`] modules. Types common to clients and
+//! servers are at the crate root.
 //!
 //! Use [`server::Server`] to accept HTTP/2 connections, [`client::Client`] for
 //! pooled client connections, or [`client::SimpleClient`] for one established
@@ -42,50 +40,42 @@
 //! [`StreamRef::send_response`] followed by [`StreamRef::send_payload`] or
 //! [`StreamRef::send_trailers`] unless the headers end the stream. An error
 //! returned by the publish service is passed to the control service as
-//! [`Control::Disconnect`] and closes the connection, stream-level failures
-//! should reset the stream with [`StreamRef::reset`] instead. The control
-//! service is optional, without it every control event gets the default
-//! acknowledgment, [`Control::ack`]. See the `examples` directory for
-//! complete servers and clients.
+//! [`Control::Disconnect`] and closes the connection. For stream-level failures,
+//! reset the stream with [`StreamRef::reset`] instead. The control service is
+//! optional; without it, every control event gets the default acknowledgment,
+//! [`Control::ack`]. See the `examples` directory for complete servers and
+//! clients.
 //!
 //! # Handshake
 //!
-//! Both clients and servers require a transport that is already ready for the
-//! HTTP/2 connection preface. The caller is responsible for negotiating HTTP/2
-//! before passing the transport to this crate.
+//! Clients and servers require a transport that is ready for the HTTP/2 connection
+//! preface. The caller negotiates HTTP/2 before passing the transport to this crate.
 //!
-//! There are three ways to reach an appropriate state to start the HTTP/2
-//! handshake.
+//! There are three ways to reach that state:
 //!
 //! * Open an HTTP/1.1 connection and perform an [upgrade].
 //! * Open a TLS connection and use ALPN to negotiate HTTP/2.
-//! * Open a connection with prior knowledge, where both the client and the
-//!   server assume that the connection is immediately ready to start the
-//!   HTTP/2 handshake once opened.
+//! * Open a connection with prior knowledge: both endpoints assume the connection
+//!   speaks HTTP/2 as soon as it is open.
 //!
 //! Once the transport is ready, pass it to [`server::Server`] or construct a
 //! [`client::SimpleClient`]. The connection setup consists of:
 //!
 //! * The client sends the connection preface (a predefined sequence of 24 octets).
-//! * Both endpoints send a SETTINGS frame.
+//! * Both endpoints send a `SETTINGS` frame.
 //!
-//! See the [Starting HTTP/2] in the specification for more details.
+//! See [Starting HTTP/2] in the specification for details.
 //!
 //! # Flow control
 //!
-//! [Flow control] is a fundamental feature of HTTP/2. This crate
-//! exposes flow control to the user.
+//! [Flow control] is a fundamental feature of HTTP/2, and this crate exposes it to the user.
 //!
-//! An HTTP/2 client or server may not send unlimited data to the peer. When a
-//! stream is initiated, both the client and the server are provided with an
-//! initial window size for that stream.  A window size is the number of bytes
-//! the endpoint can send to the peer. At any point in time, the peer may
-//! increase this window size by sending a `WINDOW_UPDATE` frame. Once a client
-//! or server has sent data filling the window for a stream, no further data may
-//! be sent on that stream until the peer increases the window.
+//! Each stream starts with an initial window size: the number of bytes the endpoint may
+//! send to the peer on that stream. The peer increases the window with `WINDOW_UPDATE`
+//! frames. Once the window is full, no more data may be sent on the stream until the peer
+//! increases it.
 //!
-//! There is also a **connection level** window governing data sent across all
-//! streams.
+//! A **connection-level** window also limits the data sent across all streams.
 //!
 //! Inbound flow-control capacity is represented by [`Capacity`]. Consuming or
 //! dropping a capacity value releases receive-window capacity to the peer.
@@ -94,7 +84,8 @@
 //!
 //! # Features
 //!
-//! * `trace` - logs every frame and stream state change at trace level.
+//! * `trace` - logs received frames, stream state changes and client pool activity at
+//!   debug and trace levels.
 //!
 //! [HTTP/2]: https://www.rfc-editor.org/rfc/rfc9113
 //! [ntex]: https://docs.rs/ntex/

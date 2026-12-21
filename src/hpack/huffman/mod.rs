@@ -12,6 +12,7 @@ use crate::hpack::DecoderError;
 const PEEK_BITS: u32 = 12;
 /// Longest code in the HPACK Huffman table (EOS).
 const MAX_BITS: usize = 30;
+/// Symbol of the end-of-string code.
 const EOS: u16 = 256;
 
 /// Short codes indexed by the next `PEEK_BITS` input bits.
@@ -26,6 +27,7 @@ static PEEK_TABLE: [u32; 1 << PEEK_BITS] = build_peek_table();
 /// so codes of each length are consecutive in this order.
 static CANONICAL: Canonical = build_canonical();
 
+/// Lookup tables for codes longer than `PEEK_BITS`.
 struct Canonical {
     symbols: [u16; 257],
     /// First code of each length.
@@ -102,6 +104,10 @@ const fn build_canonical() -> Canonical {
     c
 }
 
+/// Decodes a Huffman-encoded string (RFC 7541 §5.2).
+///
+/// The output is written to `buf` and taken from it, so `buf` should be empty. On error
+/// `buf` keeps its previous content.
 pub(crate) fn decode(src: &[u8], buf: &mut BytesMut) -> Result<Bytes, DecoderError> {
     let start = buf.len();
     // The shortest code is 5 bits
@@ -187,7 +193,8 @@ fn decode_into(src: &[u8], out: &mut SpareWriter<'_>) -> Result<(), DecoderError
 
 /// Decodes a code longer than `PEEK_BITS` from the top of `acc`.
 ///
-/// Returns `None` if `bits` is too short to contain a complete code.
+/// Returns the symbol and the code length, or `None` if the `bits` valid bits of `acc`
+/// do not hold a complete code.
 #[cold]
 fn decode_long(acc: u64, bits: u32) -> Option<(u16, u32)> {
     let c = &CANONICAL;
@@ -238,7 +245,7 @@ pub(super) fn encode_into(src: &[u8], dst: &mut [MaybeUninit<u8>]) -> usize {
     }
 
     if bits_left != 40 {
-        // This writes the EOS token
+        // Pad the last byte with the most significant bits of EOS (all ones)
         bits |= (1 << bits_left) - 1;
         dst[written].write((bits >> 32) as u8);
         written += 1;

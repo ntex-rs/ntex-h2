@@ -2,10 +2,9 @@
 
 use std::fmt;
 
-/// A helper macro that unpacks a sequence of 4 bytes found in the buffer with
-/// the given identifier, starting at the given offset, into the given integer
-/// type. Obviously, the integer type should be able to support at least 4
-/// bytes.
+/// Reads 4 big-endian bytes of `$buf` at `$offset` as the integer type `$tip`.
+///
+/// `$tip` must be at least 4 bytes wide.
 ///
 /// # Examples
 ///
@@ -83,23 +82,24 @@ pub type WindowSize = u32;
 /// Encoded HTTP/2 frame header length in bytes.
 pub const HEADER_LEN: usize = 9;
 
-/// Payload size threshold below which frame headers and payloads are written
-/// together into the current `BytePages` page. Matches `ntex-bytes`'s
-/// `APPEND_COPY_LIMIT`.
+/// Largest payload that is copied into the current `BytePages` page together with
+/// its frame header; larger payloads are appended without copying.
+///
+/// Matches `APPEND_COPY_LIMIT` of `ntex-bytes`.
 pub(crate) const SMALL_DATA_SIZE: usize = 4096;
 
 /// Decoded HTTP/2 frame.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Frame {
-    /// DATA frame.
+    /// `DATA` frame.
     Data(Data),
-    /// HEADERS frame.
+    /// `HEADERS` frame, with the complete header block of any `CONTINUATION` frames.
     Headers(Headers),
-    /// PRIORITY frame.
+    /// `PRIORITY` frame.
     Priority(Priority),
-    /// SETTINGS frame.
+    /// `SETTINGS` frame.
     Settings(Settings),
-    /// PING frame.
+    /// `PING` frame.
     Ping(Ping),
     /// `GOAWAY` frame.
     GoAway(GoAway),
@@ -109,8 +109,8 @@ pub enum Frame {
     Reset(Reset),
     /// A received frame that is invalid for its stream only.
     ///
-    /// The codec reports stream-level errors as this frame instead of a
-    /// decode error, the connection remains usable.
+    /// The codec reports stream errors as this frame instead of a decode error, so the
+    /// connection stays usable. The encoder ignores it.
     Invalid(InvalidFrame),
 }
 
@@ -132,8 +132,9 @@ impl fmt::Debug for Frame {
 
 /// A received frame that is invalid for its stream only (RFC 9113 §5.4.2).
 ///
-/// The HPACK state is updated before the frame is reported, so the
-/// connection can continue.
+/// Reported for a `HEADERS` frame whose header block is malformed or too large, or whose
+/// stream depends on itself, and for an invalid `PRIORITY` frame. The header block is still
+/// decoded, so the HPACK state stays in sync and the connection can continue.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct InvalidFrame {
     kind: Kind,
@@ -167,7 +168,7 @@ impl InvalidFrame {
         self.error
     }
 
-    /// Checks if the frame closes the sender's side of the stream.
+    /// Returns `true` if the frame has the `END_STREAM` flag.
     pub(crate) fn is_end_stream(&self) -> bool {
         self.end_stream
     }
@@ -179,83 +180,87 @@ impl From<InvalidFrame> for Frame {
     }
 }
 
-/// Errors that can occur during parsing an HTTP/2 frame.
+/// Error found while decoding a frame.
+///
+/// [`reason`](Self::reason) returns the error code sent to the peer.
 #[derive(thiserror::Error, Debug, Copy, Clone, PartialEq, Eq)]
 pub enum FrameError {
-    /// A PING, GOAWAY or `WINDOW_UPDATE` frame has an invalid length.
+    /// A `PING`, `GOAWAY` or `WINDOW_UPDATE` frame has an invalid length.
     #[error("Invalid frame length")]
     BadFrameSize,
 
-    /// Frame size exceeded
+    /// A frame payload is larger than the maximum frame size.
     #[error("Frame size exceeded")]
     MaxFrameSize,
 
-    /// The padding length was larger than the frame-header-specified
-    /// length of the payload.
+    /// The padding does not fit in the frame payload, or a padded `DATA` frame has no pad
+    /// length field.
     #[error("The padding length was larger than the frame-header-specified length of the payload")]
     TooMuchPadding,
 
-    /// Headers frame contains too many headers, or the header list is too large
+    /// A header block has too many fields, or its header list size is too large.
+    ///
+    /// This is a stream error for the given stream.
     #[error("Headers frame contains too many headers")]
     TooManyHeaders(StreamId),
 
-    /// An invalid setting value was provided
+    /// A `SETTINGS_ENABLE_PUSH`, `SETTINGS_ENABLE_CONNECT_PROTOCOL` or
+    /// `SETTINGS_MAX_FRAME_SIZE` value is out of range.
     #[error("An invalid setting value was provided")]
     InvalidSettingValue,
 
-    /// `SETTINGS_INITIAL_WINDOW_SIZE` value is above the maximum window size
+    /// A `SETTINGS_INITIAL_WINDOW_SIZE` value is above 2^31 - 1.
     #[error("Initial window size is above the maximum window size")]
     InvalidInitialWindowSize,
 
-    /// The payload length specified by the frame header was not the
-    /// value necessary for the specific frame type.
+    /// A `RST_STREAM`, `PRIORITY` or `SETTINGS` frame has an invalid payload length.
     #[error(
         "The payload length specified by the frame header was not the value necessary for the specific frame type"
     )]
     InvalidPayloadLength,
 
-    /// Received a payload with an ACK settings frame
+    /// A `SETTINGS` acknowledgment has a payload.
     #[error("Received a payload with an ACK settings frame")]
     InvalidPayloadAckSettings,
 
-    /// An invalid stream identifier was provided.
+    /// A frame has an invalid stream ID.
     ///
-    /// This is returned if a SETTINGS or PING frame is received with a stream
-    /// identifier other than zero.
+    /// Returned for a `SETTINGS`, `PING` or `GOAWAY` frame on a stream other than zero,
+    /// and for a `DATA`, `HEADERS` or `PRIORITY` frame on stream zero.
     #[error("An invalid stream identifier was provided")]
     InvalidStreamId,
 
-    /// A request or response is malformed.
+    /// A header block is malformed (RFC 9113 §8.1.1), or a `HEADERS` frame is too short
+    /// for its pad length or priority fields.
+    ///
+    /// A malformed header block is a stream error.
     #[error("A request or response is malformed")]
     MalformedMessage,
 
-    /// An invalid stream dependency ID was provided
-    ///
-    /// This is returned if a HEADERS or PRIORITY frame is received with an
-    /// invalid stream identifier.
+    /// A `HEADERS` or `PRIORITY` frame makes a stream depend on itself (RFC 7540 §5.3.1).
     #[error("An invalid stream dependency ID was provided")]
     InvalidDependencyId,
 
-    /// An invalid connection preface: wrong client preface bytes, or a first
-    /// frame of unknown type.
+    /// An invalid connection preface: wrong client preface bytes, or a first frame of
+    /// unknown type.
     #[error("An invalid preface")]
     InvalidPreface,
 
-    /// Unexpected push promise
+    /// A `PUSH_PROMISE` frame was received; server push is not supported.
     #[error("Unexpected push promise")]
     UnexpectedPushPromise,
 
-    /// Continuation related error
+    /// Invalid `CONTINUATION` frame sequence.
     #[error("{0}")]
     Continuation(#[from] FrameContinuationError),
 
-    /// Failed to perform HPACK decoding
+    /// HPACK decoding failed.
     #[error("{0}")]
     Hpack(#[from] hpack::DecoderError),
 }
 
 impl FrameError {
-    /// Returns the error code for the frame error.
+    /// Returns the error code to send to the peer.
     pub fn reason(&self) -> Reason {
         match self {
             FrameError::BadFrameSize
@@ -275,26 +280,26 @@ impl FrameError {
     }
 }
 
-/// Errors involving a HEADERS/CONTINUATION frame sequence.
+/// Error in a `HEADERS` and `CONTINUATION` frame sequence.
 #[derive(thiserror::Error, Debug, Copy, Clone, PartialEq, Eq)]
 pub enum FrameContinuationError {
-    /// Continuation frame is expected
+    /// A frame other than `CONTINUATION` arrived inside a header block.
     #[error("Continuation frame is expected")]
     Expected,
 
-    /// Continuation frame is unexpected
+    /// A `CONTINUATION` frame arrived outside of a header block.
     #[error("Continuation frame is unexpected")]
     Unexpected,
 
-    /// Continuation frame's stream id is unexpected
+    /// A `CONTINUATION` frame is on a different stream than its header block.
     #[error("Continuation frame's stream id is unexpected")]
     UnknownStreamId,
 
-    /// Max left over size
+    /// The encoded header block is larger than the maximum header list size.
     #[error("Max left over size")]
     MaxLeftoverSize,
 
-    /// Max count of Continuations
+    /// A header block has more `CONTINUATION` frames than allowed.
     #[error("Max count of Continuations")]
     MaxContinuations,
 }

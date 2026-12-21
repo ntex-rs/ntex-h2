@@ -4,8 +4,8 @@ use ntex_bytes::{BytePages, Bytes};
 
 use crate::frame::{self, FrameError, Head, Kind, Reason, StreamId};
 
-/// A `GOAWAY` frame, initiates connection shutdown or signals a
-/// connection error (RFC 9113 §6.8).
+/// A `GOAWAY` frame that starts connection shutdown or signals a connection error
+/// (RFC 9113 §6.8).
 #[derive(Clone, Eq, PartialEq)]
 pub struct GoAway {
     last_stream_id: StreamId,
@@ -14,8 +14,7 @@ pub struct GoAway {
 }
 
 impl GoAway {
-    /// Creates a `GOAWAY` frame with the given error code, the last stream
-    /// id set to 0 and no debug data.
+    /// Creates a `GOAWAY` frame with last stream ID 0 and no debug data.
     pub fn new(reason: Reason) -> Self {
         GoAway {
             last_stream_id: 0.into(),
@@ -25,8 +24,7 @@ impl GoAway {
     }
 
     #[must_use]
-    /// Sets the highest peer-initiated stream id that was or might be
-    /// processed.
+    /// Sets the highest peer-initiated stream ID that was or might be processed.
     pub fn set_last_stream_id(mut self, id: StreamId) -> Self {
         self.last_stream_id = id;
         self
@@ -35,8 +33,8 @@ impl GoAway {
     #[must_use]
     /// Sets the opaque debug data.
     ///
-    /// [`Codec`](crate::Codec) truncates debug data that does not fit the
-    /// peer's maximum frame size.
+    /// [`Codec`](crate::Codec) truncates debug data that does not fit the peer's maximum
+    /// frame size.
     pub fn set_data<T>(mut self, data: T) -> Self
     where
         Bytes: From<T>,
@@ -52,8 +50,7 @@ impl GoAway {
         self
     }
 
-    /// Returns the highest peer-initiated stream id that was or might be
-    /// processed.
+    /// Returns the highest peer-initiated stream ID that was or might be processed.
     pub fn last_stream_id(&self) -> StreamId {
         self.last_stream_id
     }
@@ -68,7 +65,11 @@ impl GoAway {
         &self.data
     }
 
-    /// Parses a `GOAWAY` frame payload, the debug data is not copied.
+    /// Parses a `GOAWAY` frame payload.
+    ///
+    /// The debug data shares the payload buffer. The reserved bit of the last stream ID is
+    /// ignored. Fails with [`FrameError::BadFrameSize`] if the payload is shorter than
+    /// 8 bytes.
     pub fn load(mut payload: Bytes) -> Result<GoAway, FrameError> {
         if payload.len() < 8 {
             return Err(FrameError::BadFrameSize);

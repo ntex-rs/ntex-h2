@@ -686,6 +686,37 @@ fn continuation_frame_limit() {
     ));
 }
 
+/// STATEMENT: The receive header-list limit applies to the header block accumulated across
+/// `Continuation` frames, rejecting it with `FrameContinuationError::MaxLeftoverSize` once it
+/// exceeds the limit.
+///
+/// HOW:
+/// - Set `Codec::set_recv_header_list_size` to 8 and send a 3-byte `Headers` fragment without
+///   `END_HEADERS`.
+/// - Complete it with a 5-byte `Continuation`, reaching exactly the limit, and assert a frame is
+///   decoded.
+/// - Repeat with a 6-byte `Continuation`; although each fragment is below the limit, assert
+///   decoding fails with `FrameContinuationError::MaxLeftoverSize`.
+#[test]
+fn continuation_header_block_size_is_limited() {
+    for (name, ok) in [(&b"x"[..], true), (&b"xy"[..], false)] {
+        let codec = Codec::default();
+        codec.set_recv_header_list_size(8);
+
+        let mut buf = BytesMut::from(&raw_frame(1, 0, 1, &REQUEST_PSEUDO)[..]);
+        buf.extend_from_slice(&raw_frame(9, END_HEADERS, 1, &literal_field(name, b"a")));
+        let res = codec.decode(&mut buf);
+        if ok {
+            assert!(matches!(res, Ok(Some(_))), "{res:?}");
+        } else {
+            assert_eq!(
+                res.unwrap_err(),
+                FrameError::Continuation(frame::FrameContinuationError::MaxLeftoverSize)
+            );
+        }
+    }
+}
+
 /// STATEMENT: Unknown header-frame flag bits do not appear in the decoded flags.
 ///
 /// HOW:

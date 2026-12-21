@@ -1,11 +1,10 @@
 use ntex_bytes::{ByteString, Bytes};
 use ntex_util::time::Seconds;
 
-// Constants
 pub(crate) const MAX_WINDOW_SIZE: i32 = i32::MAX;
 pub(crate) const DEFAULT_MAX_HEADERS: usize = 96;
 pub(crate) const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 256;
-// assumed peer limit until its SETTINGS arrive, RFC 9113 §6.5.2 recommends
+// assumed peer limit until its `SETTINGS` arrive; RFC 9113 §6.5.2 recommends
 // no smaller than 100
 pub(crate) const DEFAULT_REMOTE_MAX_CONCURRENT_STREAMS: u32 = 100;
 // an idle connection frees a stream map that held more streams than this
@@ -14,8 +13,8 @@ pub(crate) const DEFAULT_RESET_STREAM_MAX: usize = 32;
 // number of recent peer streams the rapid-reset ratio is measured over
 pub(crate) const RESET_RATIO_WINDOW: u32 = 1024;
 pub(crate) const DEFAULT_RESET_STREAM_SECS: Seconds = Seconds(30);
-// consecutive empty DATA frames that do not end the stream, the peer can
-// send them without using receive window
+// limit of consecutive empty `DATA` frames that do not end the stream; they use
+// no receive window. Reaching it fails the connection with `ENHANCE_YOUR_CALM`
 pub(crate) const MAX_EMPTY_DATA_FRAMES: u8 = 10;
 pub(crate) const DEFAULT_CONNECTION_WINDOW_SIZE: i32 = 4_194_304;
 pub(crate) const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: u32 = 48 * 1024;

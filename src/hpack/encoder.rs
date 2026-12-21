@@ -14,7 +14,7 @@ pub struct Encoder {
     blocks: BlockCache,
 }
 
-/// Largest header block kept by the block cache, an indexed field takes one or
+/// Largest header block kept by the block cache. An indexed field usually takes one or
 /// two bytes.
 const CACHED_BLOCK_MAX: usize = 32;
 
@@ -28,8 +28,8 @@ struct BlockCache {
 
 #[derive(Debug)]
 struct CachedBlock {
-    // Keeps the map alive and unchanged, a live `Rc` cannot be mutated and
-    // its address cannot be reused
+    // Keeps the map alive and unchanged. While this clone exists, the map cannot be
+    // mutated and its address cannot be reused.
     fields: Rc<HeaderMap>,
     status: Option<StatusCode>,
     version: usize,
@@ -37,6 +37,9 @@ struct CachedBlock {
     block: [u8; CACHED_BLOCK_MAX],
 }
 
+/// Pending dynamic table size update.
+///
+/// `Two` signals the smallest size before the final one (RFC 7541 §4.2).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum SizeUpdate {
     One(usize),
@@ -44,7 +47,9 @@ enum SizeUpdate {
 }
 
 impl Encoder {
-    /// Creates an encoder with the specified table size and storage capacity.
+    /// Creates an encoder with a dynamic table of `max_size` bytes.
+    ///
+    /// The table index holds at least `capacity` entries before it grows.
     pub fn new(max_size: usize, capacity: usize) -> Encoder {
         Encoder {
             table: Table::new(max_size, capacity),
@@ -55,7 +60,7 @@ impl Encoder {
 
     /// Releases the dynamic table.
     ///
-    /// The peer's table state is lost, the encoder must not be used for the
+    /// The table no longer matches the peer's, so the encoder must not be used for the
     /// same connection afterwards.
     pub(crate) fn release(&mut self) {
         self.size_update = None;
@@ -69,9 +74,11 @@ impl Encoder {
         (self.table.size(), self.table.capacity())
     }
 
-    /// Queues a maximum dynamic table size update.
+    /// Queues a dynamic table size update.
     ///
-    /// The next call to `encode` will include a dynamic size update frame.
+    /// The next header block starts with it (RFC 7541 §6.3). If the size is lowered and
+    /// then raised before that block, both the smallest and the final size are sent
+    /// (RFC 7541 §4.2).
     pub fn update_max_size(&mut self, val: usize) {
         match self.size_update {
             Some(SizeUpdate::One(old)) => {
@@ -93,9 +100,8 @@ impl Encoder {
                 }
             }
             None => {
+                // No update is needed if the size already matches
                 if val != self.table.max_size() {
-                    // Don't bother writing a frame if the value already matches
-                    // the table's max size.
                     self.size_update = Some(SizeUpdate::One(val));
                 }
             }
@@ -103,10 +109,15 @@ impl Encoder {
     }
 
     #[allow(clippy::missing_panics_doc)]
-    /// Encodes a set of headers into `dst`.
+    /// Encodes a header block into `dst`, starting with any pending size update.
     ///
-    /// Leading and trailing whitespace of field values is not encoded, a peer
-    /// must reject it (RFC 9113 §8.2.1).
+    /// A header with a `None` name reuses the name of the previous header, and its value
+    /// is not added to the dynamic table. Leading and trailing whitespace of field values
+    /// is not encoded, because a peer must reject it (RFC 9113 §8.2.1).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the first header has a `None` name.
     pub fn encode<I>(&mut self, headers: I, dst: &mut BytesMut)
     where
         I: IntoIterator<Item = Header<Option<HeaderName>>>,
@@ -118,8 +129,6 @@ impl Encoder {
 
         for header in headers {
             match header.reify() {
-                // The header has an associated name. In which case, try to
-                // index it in the table.
                 Ok(header) => {
                     let index = self.encode_indexed(header.as_ref(), &mut dst);
 
@@ -130,11 +139,9 @@ impl Encoder {
                         None => LastName::Literal(header),
                     });
                 }
-                // The header does not have an associated name. This means that
-                // the name is the same as the previously yielded header. In
-                // which case, we skip table lookup and just use the same index
-                // as the previous entry. The value is not indexed, so only its
-                // bytes are trimmed.
+                // The name repeats the previous one, so reuse its index or literal
+                // without a table lookup. The value is not indexed, so only its bytes
+                // are trimmed.
                 Err(value) => match last.as_ref() {
                     Some(LastName::Index(idx)) => {
                         let bytes = value.as_bytes().trim_ascii();
@@ -156,10 +163,10 @@ impl Encoder {
         }
     }
 
-    /// Encodes pending dynamic table size updates.
+    /// Encodes pending dynamic table size updates and resizes the table.
     ///
-    /// Must be called once at the start of each header block encoded
-    /// with `encode_ref`.
+    /// Must be called once at the start of each header block encoded with `encode_ref`
+    /// or `encode_shared`.
     pub(crate) fn encode_size_updates(&mut self, dst: &mut SpareWriter<'_>) {
         match self.size_update.take() {
             Some(SizeUpdate::One(val)) => {
@@ -195,9 +202,10 @@ impl Encoder {
 
     /// Encodes the header block of a shared header map into `dst`.
     ///
-    /// `encode` encodes the block, the block may also contain pseudo headers,
-    /// only `:status` is allowed. A block that does not change the dynamic
-    /// table is cached, it is copied while the table and `fields` are the same.
+    /// `encode` writes the block. Of the pseudo-headers it may encode only `:status`,
+    /// the only one in the cache key. A block of at most `CACHED_BLOCK_MAX` bytes that
+    /// leaves the dynamic table unchanged is cached. It is reused while the table version,
+    /// `fields` and `status` are the same.
     pub(crate) fn encode_shared<F>(
         &mut self,
         fields: &Rc<HeaderMap>,
@@ -218,7 +226,7 @@ impl Encoder {
             let mut w = dst.spare_writer(0);
             encode(self, &mut w);
         }
-        // a block that changed the table could never match, keep the slot
+        // A block that changed the table can never match, so keep the slot
         if self.table.version() == version {
             self.blocks.insert(fields, status, version, &dst[start..]);
         }
@@ -242,8 +250,9 @@ impl Encoder {
         index
     }
 
-    /// Encodes a field without the leading and trailing whitespace of its value,
-    /// the dynamic table gets the trimmed value, so it matches the peer's table.
+    /// Encodes a field without the leading and trailing whitespace of its value.
+    ///
+    /// The dynamic table stores the trimmed value, so it matches the peer's table.
     #[cold]
     #[inline(never)]
     fn encode_trimmed(
@@ -297,7 +306,7 @@ impl BlockCache {
         if block.len() > CACHED_BLOCK_MAX {
             return;
         }
-        // `next` is never the most recently used slot, so a live block is kept
+        // `next` is never the most recently used slot, so that block is kept
         let idx = self.next;
         let mut cached = CachedBlock {
             fields: fields.clone(),
@@ -322,6 +331,7 @@ enum LastName {
 /// 7-bit HPACK integer prefix (`33 * 30 / 8 = 123.75 < 127`).
 const SHORT_STR_MAX: usize = 33;
 
+/// Encodes `header` with the representation chosen by the table (RFC 7541 §6).
 #[inline]
 fn encode_header(index: Index, header: HeaderRef<'_>, dst: &mut SpareWriter<'_>) {
     match index {
@@ -362,10 +372,13 @@ impl Default for Encoder {
     }
 }
 
+/// Encodes a dynamic table size update (RFC 7541 §6.3).
 fn encode_size_update(val: usize, dst: &mut SpareWriter<'_>) {
     encode_int(val, 5, 0b0010_0000, dst);
 }
 
+/// Encodes a literal without indexing, or never indexed if `sensitive`, with an indexed
+/// name (RFC 7541 §6.2.2, §6.2.3).
 #[inline]
 fn encode_not_indexed(name: usize, value: &[u8], sensitive: bool, dst: &mut SpareWriter<'_>) {
     if sensitive {
@@ -377,6 +390,8 @@ fn encode_not_indexed(name: usize, value: &[u8], sensitive: bool, dst: &mut Spar
     encode_str(value, dst);
 }
 
+/// Encodes a literal without indexing, or never indexed if `sensitive`, with a literal
+/// name (RFC 7541 §6.2.2, §6.2.3).
 fn encode_not_indexed2(name: &[u8], value: &[u8], sensitive: bool, dst: &mut SpareWriter<'_>) {
     if sensitive {
         dst.push(0b10000);
@@ -388,11 +403,13 @@ fn encode_not_indexed2(name: &[u8], value: &[u8], sensitive: bool, dst: &mut Spa
     encode_str(value, dst);
 }
 
+/// Encodes a string literal (RFC 7541 §5.2). Non-empty strings are always Huffman-encoded.
 fn encode_str(val: &[u8], dst: &mut SpareWriter<'_>) {
     if val.is_empty() {
-        // Write an empty string
         dst.push(0);
     } else if val.len() <= SHORT_STR_MAX {
+        // The length fits in one byte, so reserve room for the longest codes and
+        // write the length after the string
         let max_len = (val.len() * 30).div_ceil(8);
         dst.reserve(1 + max_len);
         let spare = dst.spare_capacity_mut();
@@ -412,14 +429,11 @@ fn encode_str(val: &[u8], dst: &mut SpareWriter<'_>) {
     }
 }
 
-/// Encode an integer into the given destination buffer
+/// Encodes an integer with a `prefix_bits`-bit prefix (RFC 7541 §5.1).
+///
+/// `first_byte` holds the representation bits above the prefix.
 #[inline]
-fn encode_int(
-    value: usize,       // The integer to encode
-    prefix_bits: usize, // The number of bits in the prefix
-    first_byte: u8,     // The base upon which to start encoding the int
-    dst: &mut SpareWriter<'_>,
-) {
+fn encode_int(value: usize, prefix_bits: usize, first_byte: u8, dst: &mut SpareWriter<'_>) {
     if encode_int_one_byte(value, prefix_bits) {
         dst.push(first_byte | value as u8);
     } else {
@@ -427,6 +441,7 @@ fn encode_int(
     }
 }
 
+/// Encodes an integer that does not fit in the prefix.
 #[cold]
 #[inline(never)]
 fn encode_int_multi(mut value: usize, prefix_bits: usize, first_byte: u8, dst: &mut SpareWriter<'_>) {
@@ -445,7 +460,7 @@ fn encode_int_multi(mut value: usize, prefix_bits: usize, first_byte: u8, dst: &
     dst.push(value as u8);
 }
 
-/// Returns true if the in the int can be fully encoded in the first byte.
+/// Returns whether `value` fits in the prefix of the first byte.
 #[inline]
 fn encode_int_one_byte(value: usize, prefix_bits: usize) -> bool {
     value < (1 << prefix_bits) - 1
@@ -1391,6 +1406,47 @@ mod test {
             );
         }
         map
+    }
+
+    /// STATEMENT: Every `:status` in the static table is encoded as its static index and
+    /// decodes back to the same status.
+    ///
+    /// HOW:
+    /// - Encode statuses 200, 204, 206, 304, 400, 404 and 500 with the default `Encoder`.
+    /// - Check each is the single byte for static index 8 to 14 and the dynamic table stays
+    ///   empty.
+    /// - Decode each block with a `Decoder` and check it gives the original status.
+    #[test]
+    fn test_static_statuses_round_trip() {
+        let mut encoder = Encoder::default();
+        let mut decoder = crate::hpack::Decoder::default();
+        let statuses = [200, 204, 206, 304, 400, 404, 500];
+
+        for (index, code) in (8..).zip(statuses) {
+            let status = StatusCode::from_u16(code).unwrap();
+            let res = encode(&mut encoder, vec![Header::Status(status)]);
+            assert_eq!(*res, [0x80 | index], "{code}");
+            assert_eq!(encoder.table.len(), 0);
+
+            let mut out = vec![];
+            decoder.decode(&mut res.freeze(), |h| out.push(h)).unwrap();
+            assert_eq!(out, [Header::Status(status)], "{code}");
+        }
+    }
+
+    /// STATEMENT: `encode` panics when the first header has no name to repeat.
+    ///
+    /// HOW:
+    /// - Encode a block whose only header is a `Header::Field` with a `None` name.
+    /// - Expect a panic with the missing previous index message.
+    #[test]
+    #[should_panic(expected = "encoding header without name, but no previous index to use for name")]
+    fn test_nameless_first_header_panics() {
+        let header = Header::Field {
+            name: None,
+            value: HeaderValue::from_static("a"),
+        };
+        encode(&mut Encoder::default(), vec![header]);
     }
 
     fn encode(e: &mut Encoder, hdrs: Vec<Header<Option<HeaderName>>>) -> BytesMut {

@@ -10,29 +10,33 @@ use crate::{error, frame, stream::StreamRef};
 /// Connection control event.
 #[derive(Debug)]
 pub enum Control<E> {
-    /// The connection is preparing to disconnect.
+    /// The connection is closing.
+    ///
+    /// After a received `GOAWAY`, the remaining streams complete first.
     Disconnect(Reason<E>),
     /// A request contains `Expect: 100-continue`.
     ///
-    /// The server does not emit this event, it is created by the application
-    /// layer with [`Control::expect`] before the request is processed.
+    /// The server does not emit this event. The application layer creates it with
+    /// [`Control::expect`] before the request is processed.
     Expect(Expect),
 }
 
 #[derive(Debug)]
 /// Reason a connection is disconnecting.
 pub enum Reason<E> {
-    /// Application-level request service error.
+    /// The publish service failed.
     Error(Error<E>),
-    /// HTTP/2 connection protocol error.
+    /// HTTP/2 connection protocol error or timeout.
     ProtocolError(ConnectionError),
     /// A remote `GOAWAY` frame was received.
     GoAway(GoAway),
-    /// The peer disconnected.
+    /// The transport was closed or failed.
     PeerGone(PeerGone),
 }
 
 /// Response from a connection control service.
+///
+/// The frame it carries, if any, is sent to the peer.
 #[derive(Clone, Debug)]
 pub struct ControlAck {
     pub(crate) frame: Option<Frame>,
@@ -52,7 +56,7 @@ impl ControlAck {
 }
 
 impl<E> Control<E> {
-    /// Creates a new `Control` message for a request with `Expect: 100-continue`.
+    /// Creates a [`Control::Expect`] event for a request with `Expect: 100-continue`.
     pub fn expect(stream: StreamRef, pseudo: PseudoHeaders, headers: HeaderMap) -> Self {
         Control::Expect(Expect {
             stream,
@@ -61,24 +65,24 @@ impl<E> Control<E> {
         })
     }
 
-    /// Create a new `Control` message for app level errors
+    /// Creates an event for a publish service error.
     ///
     /// `last_id` is the last stream initiated by the peer.
     pub(super) fn error(err: E, last_id: frame::StreamId) -> Self {
         Control::Disconnect(Reason::Error(Error::new(err, last_id)))
     }
 
-    /// Create a new `Control` message from GOAWAY packet.
+    /// Creates an event for a received `GOAWAY` frame.
     pub(super) fn go_away(frm: frame::GoAway) -> Self {
         Control::Disconnect(Reason::GoAway(GoAway(frm)))
     }
 
-    /// Create a new `Control` message from DISCONNECT packet.
+    /// Creates an event for a closed or failed transport.
     pub(super) fn peer_gone(err: Option<io::Error>) -> Self {
         Control::Disconnect(Reason::PeerGone(PeerGone(err)))
     }
 
-    /// Create a new `Control` message for protocol level errors
+    /// Creates an event for a connection protocol error or timeout.
     ///
     /// `last_id` is the last stream initiated by the peer.
     pub(super) fn proto_error(
@@ -111,7 +115,9 @@ impl<E> Reason<E> {
     }
 }
 
-/// Application-level service error control event.
+/// Publish service error event.
+///
+/// The default acknowledgment sends `GOAWAY(INTERNAL_ERROR)`.
 #[derive(Debug)]
 pub struct Error<E> {
     err: E,
@@ -125,7 +131,7 @@ impl<E> Error<E> {
     }
 
     #[inline]
-    /// Returns the application error.
+    /// Returns the publish service error.
     pub fn get_ref(&self) -> &E {
         &self.err
     }
@@ -139,13 +145,13 @@ impl<E> Error<E> {
     }
 
     #[inline]
-    /// Acknowledges the error and returns a `GOAWAY` response.
+    /// Acknowledges the error with the `GOAWAY` frame.
     pub fn ack(self) -> ControlAck {
         ControlAck::frame(Some(self.goaway.into()))
     }
 }
 
-/// HTTP/2 connection protocol error control event.
+/// HTTP/2 connection protocol error or timeout event.
 #[derive(Debug)]
 pub struct ConnectionError {
     err: ntex_error::Error<error::ConnectionError>,
@@ -154,6 +160,9 @@ pub struct ConnectionError {
 
 impl ConnectionError {
     /// Creates a protocol error event.
+    ///
+    /// The `GOAWAY` frame is built with
+    /// [`ConnectionError::to_goaway`](crate::ConnectionError::to_goaway).
     pub fn new(err: ntex_error::Error<error::ConnectionError>) -> Self {
         Self {
             frm: err.to_goaway(),
@@ -176,13 +185,13 @@ impl ConnectionError {
     }
 
     #[inline]
-    /// Acknowledges the error and returns a `GOAWAY` response.
+    /// Acknowledges the error with the `GOAWAY` frame.
     pub fn ack(self) -> ControlAck {
         ControlAck::frame(Some(self.frm.into()))
     }
 }
 
-/// Notification that the peer disconnected.
+/// Notification that the transport was closed or failed.
 #[derive(Debug)]
 pub struct PeerGone(pub(super) Option<io::Error>);
 
@@ -259,7 +268,10 @@ impl Expect {
     }
 
     #[inline]
-    /// Accepts the expectation, `100 Continue` is sent and the request is processed.
+    /// Accepts the expectation.
+    ///
+    /// Returns [`ExpectResult::Continue`]; the caller sends `100 Continue` and processes the
+    /// request.
     pub fn ack(self) -> ControlAck {
         ControlAck {
             frame: None,
@@ -268,8 +280,10 @@ impl Expect {
     }
 
     #[inline]
-    /// Rejects the expectation, the response with `status` and `headers`
-    /// completes the request.
+    /// Rejects the expectation.
+    ///
+    /// Returns [`ExpectResult::Failed`]; the caller completes the request with a response
+    /// with `status` and `headers`.
     ///
     /// # Panics
     ///

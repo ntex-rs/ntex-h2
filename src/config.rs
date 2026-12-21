@@ -15,23 +15,23 @@ use crate::{consts, frame, frame::Settings, frame::WindowSize};
 /// HTTP/2 connection and service configuration.
 pub struct ServiceConfig {
     pub(crate) settings: Settings,
-    /// Initial window size of locally initiated streams
+    /// Initial receive window of every stream
     pub(crate) window_sz: i32,
     pub(crate) window_sz_threshold: WindowSize,
-    /// How long a locally reset stream should ignore frames
+    /// How long a locally reset stream ignores late frames
     pub(crate) reset_duration: Duration,
-    /// Maximum number of locally reset streams to keep at a time
+    /// Maximum number of locally reset streams to remember
     pub(crate) reset_max: usize,
-    /// Initial window size for new connections.
+    /// Connection receive window
     pub(crate) connection_window_sz: i32,
     pub(crate) connection_window_sz_threshold: WindowSize,
-    /// Maximum number of remote initiated streams
+    /// Maximum number of concurrent peer-initiated streams
     pub(crate) remote_max_concurrent_streams: Option<u32>,
-    /// Limit number of continuation frames for headers
+    /// Maximum number of `CONTINUATION` frames per header block
     pub(crate) max_header_continuations: usize,
-    /// Maximum number of headers
+    /// Maximum number of fields in a received header block
     pub(crate) max_headers: usize,
-    /// Capacity availability timeout
+    /// Send capacity availability timeout
     pub(crate) capacity_timeout: Option<Seconds>,
     // /// If extended connect protocol is enabled.
     // pub extended_connect_protocol_enabled: bool,
@@ -97,17 +97,15 @@ impl ServiceConfig {
 
 impl ServiceConfig {
     #[must_use]
-    /// Indicates the initial window size (in octets) for stream-level
-    /// flow control for received data.
+    /// Sets the initial stream receive window, in octets.
     ///
-    /// The initial window of a stream is used as part of flow control. For more
-    /// details, see [flow control](https://www.rfc-editor.org/rfc/rfc9113#section-5.2).
+    /// The value is advertised with `SETTINGS_INITIAL_WINDOW_SIZE`, see
+    /// [flow control](https://www.rfc-editor.org/rfc/rfc9113#section-5.2). A stream window is
+    /// replenished only as received data is consumed, so it bounds the unconsumed data buffered
+    /// for each stream. With 0, the peer cannot send body data once it acknowledges the
+    /// settings, and streams with a body stall.
     ///
-    /// A stream window is replenished only as received data is consumed, so it bounds
-    /// the amount of unconsumed data buffered for each stream. With 0, the peer cannot
-    /// send body data once it acknowledges the settings, and streams with a body stall.
-    ///
-    /// The default value is 65,535.
+    /// The default is 65,535.
     ///
     /// # Panics
     ///
@@ -123,28 +121,25 @@ impl ServiceConfig {
 
     #[must_use]
     #[allow(clippy::missing_panics_doc)]
-    /// Indicates the initial window size (in octets) for connection-level flow control
-    /// for received data.
+    /// Sets the connection receive window, in octets.
     ///
-    /// The initial window of a connection is used as part of flow control. For more details,
-    /// see [flow control](https://www.rfc-editor.org/rfc/rfc9113#section-5.2).
+    /// See [flow control](https://www.rfc-editor.org/rfc/rfc9113#section-5.2). The window is
+    /// replenished as received data is consumed, so it bounds the unconsumed data buffered for
+    /// all streams of the connection.
     ///
-    /// The window is released when received data is consumed, so it bounds the amount of
-    /// unconsumed data buffered for all streams of the connection.
+    /// The connection window starts at 65,535 and can only grow with `WINDOW_UPDATE` frames,
+    /// so smaller values are raised to 65,535. A larger value is announced with a
+    /// `WINDOW_UPDATE` frame when the connection starts.
     ///
-    /// The connection window starts at 65,535 and can only be increased with
-    /// `WINDOW_UPDATE` frames, so values below 65,535 are raised to 65,535. A larger
-    /// value is announced with a `WINDOW_UPDATE` frame when the connection starts.
-    ///
-    /// The default value is 4 MiB.
+    /// The default is 4 MiB.
     ///
     /// # Panics
     ///
     /// Panics if `size` is negative.
     pub fn set_initial_connection_window_size(mut self, size: i32) -> Self {
         assert!((0..=consts::MAX_WINDOW_SIZE).contains(&size));
-        // a smaller limit cannot shrink the initial window, it would only stop
-        // replenishing it, with 0 for good
+        // a smaller limit cannot shrink the initial window; it would only stop
+        // replenishing it, and 0 would stop it for good
         let size = size.max(frame::DEFAULT_INITIAL_WINDOW_SIZE);
         self.connection_window_sz = size;
         self.connection_window_sz_threshold = ((size as f32) / 4.0) as u32;
@@ -152,32 +147,27 @@ impl ServiceConfig {
     }
 
     #[must_use]
-    /// Indicates the size (in octets) of the largest HTTP/2 frame payload that
-    /// the local endpoint is able to accept.
+    /// Sets the largest frame payload the local endpoint accepts, in octets.
     ///
-    /// The value is advertised to the peer with `SETTINGS_MAX_FRAME_SIZE`, the
-    /// peer must split larger payloads into multiple frames. Frames sent to the
-    /// peer are limited by the peer's own setting.
+    /// The value is advertised with `SETTINGS_MAX_FRAME_SIZE` and applies to received frames
+    /// once the peer acknowledges it. The peer must split larger payloads into multiple
+    /// frames. Frames sent to the peer are limited by the peer's own setting.
     ///
-    /// The value **must** be between 16,384 and 16,777,215. The default value is 16,384.
+    /// The value must be between 16,384 and 16,777,215. The default is 16,384.
     ///
     /// # Panics
     ///
-    /// This function panics if `max` is not within the legal range specified
-    /// above.
+    /// Panics if `max` is outside that range.
     pub fn set_max_frame_size(mut self, max: u32) -> Self {
         self.settings.set_max_frame_size(max);
         self
     }
 
     #[must_use]
-    /// Set the maximum number of headers.
+    /// Sets the maximum number of regular header fields in a received header block.
     ///
-    /// When a request is received, the parser will reserve a buffer
-    /// to store headers for optimal performance.
-    ///
-    /// If a header block contains more headers than the buffer size, the
-    /// stream is reset with `REFUSED_STREAM` reason.
+    /// Pseudo-headers are not counted. A block with more fields resets its stream with
+    /// `REFUSED_STREAM`.
     ///
     /// The default is 96.
     pub fn set_max_headers(mut self, val: usize) -> Self {
@@ -185,7 +175,7 @@ impl ServiceConfig {
         self
     }
 
-    /// Returns the maximum number of header fields in a header block.
+    /// Returns the maximum number of regular header fields in a received header block.
     ///
     /// See [`ServiceConfig::set_max_headers`].
     pub fn max_headers(&self) -> usize {
@@ -193,15 +183,14 @@ impl ServiceConfig {
     }
 
     #[must_use]
-    /// Sets the maximum decoded header-list size.
+    /// Sets the maximum header list size accepted from the peer, in octets.
     ///
-    /// This advisory setting informs a peer of the maximum size of header list
-    /// that the sender is prepared to accept, in octets. The value is based on
-    /// the uncompressed size of header fields, including the length of the name
-    /// and value in octets plus an overhead of 32 octets for each header field.
+    /// The value is advertised with `SETTINGS_MAX_HEADER_LIST_SIZE`. The size is that of the
+    /// decoded fields: name and value lengths plus 32 octets per field (RFC 9113 §6.5.2). A
+    /// received header block that exceeds it resets its stream with `REFUSED_STREAM`.
     ///
-    /// This setting is also used to limit the maximum amount of data that is
-    /// buffered to decode HEADERS frames.
+    /// It also limits the encoded header block buffered across `CONTINUATION` frames;
+    /// exceeding that is a connection error.
     ///
     /// The default is 48 KiB.
     pub fn set_max_header_list_size(mut self, max: u32) -> Self {
@@ -210,11 +199,11 @@ impl ServiceConfig {
     }
 
     #[must_use]
-    /// Sets the maximum number of continuation frames for one header block.
+    /// Sets the maximum number of `CONTINUATION` frames for one header block.
     ///
-    /// Exceeding it is a connection error. Zero rejects any continuation frame,
-    /// `usize::MAX` removes the count limit. The block size is still limited by
-    /// the maximum header list size.
+    /// Exceeding it is a connection error. Zero rejects any `CONTINUATION` frame, and
+    /// `usize::MAX` removes the count limit. The block size is still limited by the
+    /// maximum header list size.
     ///
     /// The default is 5.
     pub fn set_max_header_continuation_frames(mut self, max: usize) -> Self {
@@ -223,25 +212,20 @@ impl ServiceConfig {
     }
 
     #[must_use]
-    /// Sets the maximum number of concurrent streams.
+    /// Sets the maximum number of concurrent peer-initiated streams.
     ///
-    /// The maximum concurrent streams setting only controls the maximum number
-    /// of streams that can be initiated by the remote peer. In other words,
-    /// when this setting is set to 100, this does not limit the number of
-    /// concurrent streams that can be created by the caller.
+    /// The value is advertised with `SETTINGS_MAX_CONCURRENT_STREAMS`. It does not limit the
+    /// streams opened by the local endpoint.
     ///
-    /// It is recommended that this value be no smaller than 100, so as to not
-    /// unnecessarily limit parallelism. However, any value is legal, including
-    /// 0. If `max` is set to 0, then the remote will not be permitted to
-    /// initiate streams.
+    /// Values below 100 can needlessly limit parallelism (RFC 9113 §6.5.2), but any value is
+    /// legal. With 0, the peer cannot open streams.
     ///
-    /// If the remote exceeds the value set here, the stream is reset with
-    /// `REFUSED_STREAM`. Refused streams count toward the rapid-reset limit,
-    /// once at least 10 streams have been opened and half of them are reset
-    /// the connection is closed with `GOAWAY`
+    /// A stream above the limit is reset with `REFUSED_STREAM`. Refused streams count toward
+    /// the rapid-reset limit: once at least 10 streams were opened and about half of the
+    /// recent ones were reset, the connection is closed with `GOAWAY(ENHANCE_YOUR_CALM)`
     /// ([`ConnectionError::StreamResetsLimit`](crate::ConnectionError::StreamResetsLimit)).
     ///
-    /// The default value is 256.
+    /// The default is 256.
     ///
     /// See [Section 5.1.2] in the HTTP/2 spec for more details.
     ///
@@ -253,52 +237,34 @@ impl ServiceConfig {
     }
 
     #[must_use]
-    /// Sets the maximum number of concurrent locally reset streams.
+    /// Sets the maximum number of locally reset streams to remember.
     ///
-    /// When a stream is explicitly reset, or an unfinished stream handle is
-    /// dropped, HTTP/2 requires further frames for that stream to be ignored
-    /// for a period of time.
+    /// When a stream is reset locally, or an unfinished stream handle is dropped, frames the
+    /// peer sent before it saw the reset must be ignored for a while (RFC 9113 §5.1). The
+    /// connection keeps a history of reset streams for that. When the history is full, the
+    /// oldest entry is purged.
     ///
-    /// In order to satisfy the specification, internal state must be maintained
-    /// to implement the behavior. This state grows linearly with the number of
-    /// streams that are locally reset.
+    /// Zero disables the history. Frames for reset streams are then handled like those for
+    /// purged streams: late `DATA` is answered with `RST_STREAM(STREAM_CLOSED)` instead of
+    /// being ignored. Late `WINDOW_UPDATE`, `RST_STREAM` and `PRIORITY` frames are not
+    /// answered either way. Other frames are subject to the usual closed-stream and stream ID
+    /// checks.
     ///
-    /// This setting configures an upper
-    /// bound on the amount of state that is maintained. When this max value is
-    /// reached, the oldest reset stream is purged from memory.
-    ///
-    /// A value of zero disables reset-history retention. Frames for closed
-    /// streams are then handled as if their history had already been purged:
-    /// late `DATA` receives `RST_STREAM(STREAM_CLOSED)`, while `WINDOW_UPDATE`,
-    /// `RST_STREAM` and `PRIORITY` frames are ignored. Other frames remain
-    /// subject to the usual closed-stream and stream-id validation.
-    ///
-    /// The default value is 32.
+    /// The default is 32.
     pub fn set_max_concurrent_reset_streams(mut self, val: usize) -> Self {
         self.reset_max = val;
         self
     }
 
     #[must_use]
-    /// Sets how long locally reset stream state is retained.
+    /// Sets how long a locally reset stream is remembered.
     ///
-    /// When a stream is explicitly reset, or an unfinished stream handle is
-    /// dropped, HTTP/2 requires further frames for that stream to be ignored
-    /// for a period of time.
+    /// Late frames for a remembered stream are ignored. Once the duration elapses, the entry
+    /// is purged and late frames are handled as described by
+    /// [`Self::set_max_concurrent_reset_streams`]. The duration has no effect when that limit
+    /// is zero.
     ///
-    /// In order to satisfy the specification, internal state must be maintained
-    /// to implement the behavior. This state grows linearly with the number of
-    /// streams that are locally reset.
-    ///
-    /// The `reset_stream_duration` setting configures the max amount of time
-    /// this state will be maintained in memory. Once the duration elapses, the
-    /// stream state is purged from memory.
-    ///
-    /// Once the history is purged, late frames follow the closed-stream
-    /// handling described by [`Self::set_max_concurrent_reset_streams`].
-    /// This duration has no effect when that limit is zero.
-    ///
-    /// The default value is 30 seconds.
+    /// The default is 30 seconds.
     pub fn set_reset_stream_duration(mut self, dur: Seconds) -> Self {
         self.reset_duration = dur.into();
         self
@@ -317,10 +283,10 @@ impl ServiceConfig {
     #[must_use]
     /// Sets the connection handshake timeout.
     ///
-    /// For servers the handshake includes receiving the client preface and
-    /// creating the request service. For clients created by
-    /// [`client::Connector`](crate::client::Connector) it includes establishing
-    /// the transport and creating the connection. The connections pool uses
+    /// For servers, the handshake includes receiving the client preface and creating the
+    /// publish and control services. For clients created by
+    /// [`client::Connector`](crate::client::Connector), it includes establishing the
+    /// transport and creating the connection. The connection pool uses
     /// [`ClientBuilder::connect_timeout`](crate::client::ClientBuilder::connect_timeout)
     /// instead.
     ///
@@ -333,9 +299,9 @@ impl ServiceConfig {
     #[must_use]
     /// Sets the keep-alive ping timeout.
     ///
-    /// A `PING` frame is sent to the peer every `timeout` interval. If the
-    /// previous `PING` is not acknowledged by the next interval, the connection
-    /// is closed and the open streams fail with
+    /// A `PING` frame is sent to the peer every `timeout` interval. If the previous `PING` is
+    /// not acknowledged by the next interval, the connection is closed with `GOAWAY(NO_ERROR)`
+    /// and the open streams fail with
     /// [`ConnectionError::KeepaliveTimeout`](crate::ConnectionError::KeepaliveTimeout).
     ///
     /// A zero duration disables keep-alive pings. The default is 10 seconds.
@@ -361,10 +327,13 @@ impl ServiceConfig {
     #[must_use]
     /// Sets the send-capacity availability timeout.
     ///
-    /// A stream that waits for send capacity longer than the timeout is reset with
-    /// `CANCEL`, the waiter fails with `StreamError::CapacityTimeout`. The final
-    /// message of a remote stream is published only if the stream has a publish
-    /// call in flight, see [`StreamRef::reset`](crate::StreamRef::reset).
+    /// A stream that waits for send capacity longer than the timeout is reset with `CANCEL`,
+    /// and the waiter fails with
+    /// [`StreamError::CapacityTimeout`](crate::StreamError::CapacityTimeout). The timeout
+    /// restarts while the stream waits behind other streams for connection capacity and the
+    /// peer keeps sending connection `WINDOW_UPDATE` frames. The final message of a remote
+    /// stream is published only if the stream has a publish call in flight, see
+    /// [`StreamRef::reset`](crate::StreamRef::reset).
     ///
     /// A zero duration disables the timeout. The default is 5 seconds.
     pub fn set_capacity_timeout(mut self, timeout: Seconds) -> Self {
@@ -383,9 +352,9 @@ impl ServiceConfig {
     )]
     /// Has no effect.
     ///
-    /// The connection keeps reading frames while service calls are in flight,
-    /// so a call that waits for send capacity receives the peer's
-    /// `WINDOW_UPDATE`. Concurrent streams are limited by
+    /// The connection keeps reading frames while service calls are in flight, so a call that
+    /// waits for send capacity receives the peer's `WINDOW_UPDATE`. Concurrent streams are
+    /// limited by
     /// [`set_max_concurrent_streams`](Self::set_max_concurrent_streams) and
     /// received data by the receive windows. A publish service that is not
     /// ready pauses reading.
@@ -398,7 +367,7 @@ thread_local! {
     static SHUTDOWN: Cell<bool> = const { Cell::new(false) };
 }
 
-// Current limitation, shutdown is thread global
+// Current limitation: shutdown is global for the thread
 impl ServiceConfig {
     /// Returns whether shutdown has been requested on the current thread.
     ///
@@ -409,11 +378,10 @@ impl ServiceConfig {
 
     /// Requests shutdown for services running on the current thread.
     ///
-    /// The flag is global for the thread and cannot be reset. Server
-    /// connections check it when their dispatcher is polled next and then
-    /// disconnect gracefully, new streams are refused with `REFUSED_STREAM` and
-    /// the connection is closed after the open streams complete. Client
-    /// connections do not check the flag.
+    /// The flag is global for the thread and cannot be reset. Server connections check it the
+    /// next time their dispatcher is polled and then disconnect gracefully: they send
+    /// `GOAWAY(NO_ERROR)`, refuse new streams with `REFUSED_STREAM` and close after the open
+    /// streams complete. Client connections do not check the flag.
     pub fn shutdown() {
         SHUTDOWN.with(|v| v.set(true));
     }

@@ -4,8 +4,7 @@ use ntex_bytes::BufMut;
 
 const SIZE_INCREMENT_MASK: u32 = 1 << 31;
 
-/// A `WINDOW_UPDATE` frame, increases a flow-control window
-/// (RFC 9113 §6.9).
+/// A `WINDOW_UPDATE` frame that increases a flow-control window (RFC 9113 §6.9).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct WindowUpdate {
     stream_id: StreamId,
@@ -13,8 +12,10 @@ pub struct WindowUpdate {
 }
 
 impl WindowUpdate {
-    /// Creates a `WINDOW_UPDATE` frame, stream id 0 updates the connection
-    /// window.
+    /// Creates a `WINDOW_UPDATE` frame. Stream ID 0 updates the connection window.
+    ///
+    /// `size_increment` must be between 1 and 2^31 - 1 (RFC 9113 §6.9); it is not
+    /// checked.
     pub fn new(stream_id: StreamId, size_increment: u32) -> WindowUpdate {
         WindowUpdate {
             stream_id,
@@ -22,7 +23,7 @@ impl WindowUpdate {
         }
     }
 
-    /// Returns the stream id, 0 for the connection window.
+    /// Returns the stream ID, 0 for the connection window.
     pub fn stream_id(&self) -> StreamId {
         self.stream_id
     }
@@ -33,15 +34,17 @@ impl WindowUpdate {
         self.size_increment as i32
     }
 
-    /// Builds a `WindowUpdate` frame from a raw frame.
+    /// Parses a `WINDOW_UPDATE` frame payload.
+    ///
+    /// Fails with [`FrameError::BadFrameSize`] if the payload is not 4 bytes. A zero
+    /// increment is not rejected here.
     pub fn load(head: Head, payload: &[u8]) -> Result<WindowUpdate, FrameError> {
         debug_assert_eq!(head.kind(), crate::frame::Kind::WindowUpdate);
         if payload.len() != 4 {
             return Err(FrameError::BadFrameSize);
         }
 
-        // Clear the most significant bit, as that is reserved and MUST be ignored
-        // when received.
+        // The reserved high bit MUST be ignored (RFC 9113 §6.9)
         let size_increment = unpack_octets_4!(payload, 0, u32) & !SIZE_INCREMENT_MASK;
 
         Ok(WindowUpdate {

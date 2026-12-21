@@ -8,18 +8,14 @@ use crate::hpack;
 use super::priority::StreamDependency;
 use super::{Frame, FrameError, HEADER_LEN, Head, Kind, Protocol, StreamId, util};
 
-/// HTTP/2 HEADERS frame.
+/// A `HEADERS` frame with its decoded header block (RFC 9113 §6.2).
 ///
-/// This could be either a request or a response.
+/// Carries request headers, response headers or trailers. A received header block that
+/// spans `CONTINUATION` frames is combined into one `Headers` frame.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Headers {
-    /// The ID of the stream with which this frame is associated.
     stream_id: StreamId,
-
-    /// The header block fragment
     header_block: HeaderBlock,
-
-    /// The associated flags
     flags: HeadersFlag,
 }
 
@@ -46,11 +42,11 @@ pub struct PseudoHeaders {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HeaderBlock {
-    /// The decoded header fields
+    /// Regular header fields
     fields: HeaderMap,
 
-    /// Pseudo headers, these are broken out as they must be sent as part of the
-    /// headers frame.
+    /// Pseudo-header fields, kept apart because they must precede regular fields
+    /// (RFC 9113 §8.3)
     pseudo: PseudoHeaders,
 }
 
@@ -62,15 +58,16 @@ const ALL: u8 = END_STREAM | END_HEADERS | PADDED | PRIORITY;
 
 /// Max number of spare header maps kept per thread.
 ///
-/// Matches the default max concurrent streams, clients may send the headers of
-/// all concurrent requests before the first one completes.
+/// Matches the default maximum concurrent streams: a client may send the headers of all
+/// concurrent requests before the first one completes.
 const HDRS_MAP_POOL_SIZE: usize = 256;
 
 /// A header map with a larger capacity is not reused.
 const HDRS_MAP_MAX_CAPACITY: usize = 64;
 
-/// Capacity of a new header map, a header map with a smaller capacity is not
-/// reused. Typical request headers fit without growing the map.
+/// Capacity of a new header map; a header map with a smaller capacity is not reused.
+///
+/// Typical request headers fit without growing the map.
 const HDRS_MAP_CAPACITY: usize = 8;
 
 thread_local! {
@@ -79,10 +76,10 @@ thread_local! {
 
 /// Takes an empty header map from the per-thread pool, or allocates a new one.
 ///
-/// Return the map with [`release_header_map`], encoding an owned [`Headers`]
-/// frame recycles it. [`StreamRef::send_response`](crate::StreamRef::send_response)
-/// and [`StreamRef::send_trailers`](crate::StreamRef::send_trailers) do not
-/// take the map, release it after sending.
+/// Return the map with [`release_header_map`]. Encoding an owned [`Headers`] frame
+/// releases its map. [`StreamRef::send_response`](crate::StreamRef::send_response) and
+/// [`StreamRef::send_trailers`](crate::StreamRef::send_trailers) only borrow the map;
+/// release it after sending.
 pub fn get_header_map() -> HeaderMap {
     HDRS_MAP_POOL
         .try_with(|pool| pool.borrow_mut().pop())
@@ -91,10 +88,11 @@ pub fn get_header_map() -> HeaderMap {
         .unwrap_or_else(|| HeaderMap::with_capacity(HDRS_MAP_CAPACITY))
 }
 
-/// Returns an unused header map, decoding of the next header block reuses its allocation.
+/// Returns an unused header map to the per-thread pool.
 ///
-/// The map is cleared. Maps with a small or large capacity are dropped.
-/// Encoding an owned [`Headers`] frame recycles its map.
+/// The map is cleared, and decoding a later header block reuses its allocation. Maps with
+/// a capacity below 8 or above 64 are dropped, as are maps beyond the pool limit of 256.
+/// Encoding an owned [`Headers`] frame releases its map.
 pub fn release_header_map(mut map: HeaderMap) {
     let cap = map.capacity();
     if !(HDRS_MAP_CAPACITY..=HDRS_MAP_MAX_CAPACITY).contains(&cap) {
@@ -109,7 +107,7 @@ pub fn release_header_map(mut map: HeaderMap) {
     });
 }
 
-/// Returns an unused header map, use [`release_header_map`].
+/// Deprecated alias of [`release_header_map`].
 #[deprecated(since = "4.4.4", note = "use `release_header_map`")]
 #[doc(hidden)]
 pub fn recycle_header_map(map: HeaderMap) {
@@ -119,7 +117,7 @@ pub fn recycle_header_map(map: HeaderMap) {
 // ===== impl Headers =====
 
 impl Headers {
-    /// Creates a HEADERS frame.
+    /// Creates a `HEADERS` frame with `END_HEADERS` set; `eof` sets `END_STREAM`.
     pub fn new(stream_id: StreamId, pseudo: PseudoHeaders, fields: HeaderMap, eof: bool) -> Self {
         let mut flags = HeadersFlag::default();
         if eof {
@@ -132,7 +130,8 @@ impl Headers {
         }
     }
 
-    /// Creates an end-of-stream trailers frame.
+    /// Creates a trailers frame: no pseudo-headers, with `END_HEADERS` and `END_STREAM`
+    /// set.
     pub fn trailers(stream_id: StreamId, fields: HeaderMap) -> Self {
         let mut flags = HeadersFlag::default();
         flags.set_end_stream();
@@ -147,9 +146,15 @@ impl Headers {
         }
     }
 
-    /// Loads the header frame but doesn't actually do HPACK decoding.
+    /// Parses a `HEADERS` frame payload without HPACK decoding.
     ///
-    /// HPACK decoding is done in the `load_hpack` step.
+    /// Strips the pad length, priority fields and padding from `src`, leaving the header
+    /// block fragment for [`load_hpack`](Self::load_hpack).
+    ///
+    /// Fails with [`FrameError::InvalidStreamId`] on stream 0,
+    /// [`FrameError::MalformedMessage`] if the payload is too short for its pad length or
+    /// priority fields, [`FrameError::TooMuchPadding`] if the padding does not fit, and
+    /// [`FrameError::InvalidDependencyId`] if the stream depends on itself.
     pub fn load(head: Head, src: &mut Bytes) -> Result<Self, FrameError> {
         match Self::load_head(head, src)? {
             (_, true) => Err(FrameError::InvalidDependencyId),
@@ -157,10 +162,11 @@ impl Headers {
         }
     }
 
-    /// Loads the header frame, also returns whether the stream depends on itself.
+    /// Same as [`load`](Self::load), but returns whether the stream depends on itself
+    /// instead of failing.
     ///
-    /// A self dependency is a stream error, the header block still must be
-    /// decoded to keep the HPACK state in sync.
+    /// A self-dependency is a stream error; the header block still must be decoded to keep
+    /// the HPACK state in sync.
     pub(crate) fn load_head(head: Head, src: &mut Bytes) -> Result<(Self, bool), FrameError> {
         let flags = HeadersFlag::load(head.flag());
         let mut self_dependency = false;
@@ -169,21 +175,17 @@ impl Headers {
             return Err(FrameError::InvalidStreamId);
         }
 
-        // Read the padding length
         let pad = if flags.is_padded() {
             if src.is_empty() {
                 return Err(FrameError::MalformedMessage);
             }
             let pad = src[0] as usize;
-
-            // Drop the padding
             src.advance_to(1);
             pad
         } else {
             0
         };
 
-        // Read the stream dependency
         if flags.is_priority() {
             if src.len() < 5 {
                 return Err(FrameError::MalformedMessage);
@@ -191,8 +193,6 @@ impl Headers {
             let stream_dep = StreamDependency::load(&src[..5])?;
 
             self_dependency = stream_dep.dependency_id() == head.stream_id();
-
-            // Drop the next 5 bytes
             src.advance_to(5);
         }
 
@@ -214,14 +214,14 @@ impl Headers {
         Ok((frame, self_dependency))
     }
 
-    /// Returns the stream id and flags of a frame whose header block continues
-    /// in CONTINUATION frames.
+    /// Returns the stream ID and flags of a frame whose header block continues in
+    /// `CONTINUATION` frames, and releases the frame's header map.
     pub(crate) fn into_head(self) -> (StreamId, HeadersFlag) {
         release_header_map(self.header_block.fields);
         (self.stream_id, self.flags)
     }
 
-    /// Creates a frame for a header block received in CONTINUATION frames.
+    /// Creates a frame for a header block received in `CONTINUATION` frames.
     pub(crate) fn from_head(stream_id: StreamId, mut flags: HeadersFlag) -> Self {
         flags.set_end_headers();
         Headers {
@@ -236,9 +236,16 @@ impl Headers {
 
     /// Decodes the HPACK header block.
     ///
-    /// Fails with `FrameError::TooManyHeaders` if the block contains more than
-    /// `max_headers` regular fields, or if the decoded header list size
-    /// (name + value + 32 per field, RFC 9113 §6.5.2) exceeds `max_list_size`.
+    /// A rejected block is still decoded to the end to keep the HPACK state in sync.
+    ///
+    /// Fails with:
+    /// - [`FrameError::Hpack`] if HPACK decoding fails;
+    /// - [`FrameError::MalformedMessage`] if a pseudo-header is repeated, invalid or follows
+    ///   a regular field, or a field is connection-specific, has edge whitespace or is a `te`
+    ///   other than `trailers` (RFC 9113 §8.2, §8.3);
+    /// - [`FrameError::TooManyHeaders`] if the block has more than `max_headers` regular
+    ///   fields, or its header list size (name + value + 32 per field, RFC 9113 §6.5.2)
+    ///   exceeds `max_list_size`.
     pub fn load_hpack(
         &mut self,
         src: &mut Bytes,
@@ -255,27 +262,28 @@ impl Headers {
         self.stream_id
     }
 
-    /// Returns whether the complete header block ends in this frame sequence.
+    /// Returns `true` if the `END_HEADERS` flag is set: no `CONTINUATION` frame follows.
     pub fn is_end_headers(&self) -> bool {
         self.flags.is_end_headers()
     }
 
-    /// Marks the header block as complete.
+    /// Sets the `END_HEADERS` flag.
     pub fn set_end_headers(&mut self) {
         self.flags.set_end_headers();
     }
 
-    /// Returns whether these headers close the sending side of the stream.
+    /// Returns `true` if the `END_STREAM` flag is set: the headers close the sender's side
+    /// of the stream.
     pub fn is_end_stream(&self) -> bool {
         self.flags.is_end_stream()
     }
 
-    /// Marks these headers as closing the sending side of the stream.
+    /// Sets the `END_STREAM` flag.
     pub fn set_end_stream(&mut self) {
         self.flags.set_end_stream();
     }
 
-    /// Splits pseudo-headers and regular header fields.
+    /// Consumes the frame and returns its pseudo-headers and regular header fields.
     pub fn into_parts(self) -> (PseudoHeaders, HeaderMap) {
         (self.header_block.pseudo, self.header_block.fields)
     }
@@ -290,18 +298,19 @@ impl Headers {
         &self.header_block.pseudo
     }
 
-    /// Returns the regular header fields.
+    /// Consumes the frame and returns its regular header fields.
     pub fn into_fields(self) -> HeaderMap {
         self.header_block.fields
     }
 
-    /// Encodes the header block, split into `CONTINUATION` frames if it
-    /// exceeds `max_size`.
+    /// Encodes the frame, with the header block split into `CONTINUATION` frames if it
+    /// exceeds `max_size`, the peer's maximum frame size.
+    ///
+    /// The `END_HEADERS` flag must be set. The header map is released after encoding.
     pub fn encode(self, encoder: &mut hpack::Encoder, dst: &mut BytePages, max_size: usize) {
-        // At this point, the `is_end_headers` flag should always be set
+        // The encoder clears `END_HEADERS` itself on all frames but the last
         debug_assert!(self.flags.is_end_headers());
 
-        // Get the HEADERS frame head
         let head = self.head();
 
         self.header_block.encode(encoder, head, dst, max_size);
@@ -346,7 +355,7 @@ impl PseudoHeaders {
         })
     }
 
-    /// Creates response pseudo headers.
+    /// Creates response pseudo-headers with only `:status` set.
     pub fn response(status: StatusCode) -> Self {
         PseudoHeaders {
             method: None,
@@ -431,12 +440,12 @@ thread_local! {
     static HDRS_BUF: RefCell<BytesMut> = RefCell::new(BytesMut::with_capacity(HDRS_BUF_SIZE));
 }
 
-/// Returns whether the field is connection specific, RFC 9113 §8.2.2.
+/// Returns whether the field is connection-specific (RFC 9113 §8.2.2).
 fn is_connection_header(name: &HeaderName) -> bool {
     name == header::CONNECTION
         || name == header::TRANSFER_ENCODING
         || name == header::UPGRADE
-        // Decoded names are lower case, an exact match avoids a case-insensitive compare
+        // Decoded names are lower case; an exact match avoids a case-insensitive compare
         || matches!(name.as_str(), "keep-alive" | "proxy-connection")
 }
 
@@ -469,15 +478,13 @@ impl HeaderBlock {
             }};
         }
 
-        // If the header frame is malformed, we still have to continue decoding
-        // the headers. A malformed header frame is a stream level error, but
-        // the hpack state is connection level. In order to maintain correct
-        // state for other streams, the hpack decoding process must complete.
+        // A malformed header block is a stream error, but the HPACK state is
+        // connection-level, so decoding must complete to keep it in sync.
         let res = decoder.decode(src, |header| {
             use crate::hpack::Header;
 
-            // Once the block is rejected, remaining fields are decoded only
-            // to keep the hpack state in sync, they are not stored
+            // Once a limit is exceeded, the remaining fields are decoded only to keep the
+            // HPACK state in sync; they are not stored
             list_size = list_size.saturating_add(header.len());
             if list_size > max_list_size {
                 too_many_headers = true;
@@ -488,9 +495,7 @@ impl HeaderBlock {
 
             match header {
                 Header::Field { name, value } => {
-                    // Connection level header fields are not supported and must
-                    // result in a protocol error.
-
+                    // RFC 9113 §8.2.1 and §8.2.2
                     if is_connection_header(&name) {
                         log::trace!("load_hpack; connection level header");
                         malformed = true;
@@ -530,8 +535,7 @@ impl HeaderBlock {
                 }
             }
         });
-        // a pseudo-header value with a control character, space or DEL,
-        // RFC 9113 §8.2.1
+        // A pseudo-header value has a control character, space or DEL (RFC 9113 §8.2.1)
         let invalid_pseudo = decoder.take_invalid_pseudo();
 
         if let Err(e) = res {
@@ -561,7 +565,7 @@ impl HeaderBlock {
     }
 }
 
-/// Header fields encoded without taking ownership.
+/// Borrowed header fields to encode.
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum Fields<'a> {
     Ref(&'a HeaderMap),
@@ -627,8 +631,8 @@ fn encode_block(
         let hpack = &mut b;
         hpack.clear();
 
-        // encode hpack, reserving space for the frame head so a block that fits
-        // a single frame is copied to `dst` at once
+        // Reserve space for the frame header, so a block that fits one frame is copied to
+        // `dst` at once
         match fields {
             Fields::Shared(map) => {
                 {
@@ -659,7 +663,7 @@ fn encode_block(
             loop {
                 let end = cmp::min(start + max_size, hpack.len());
 
-                // encode the header payload
+                // more fragments follow: clear `END_HEADERS`
                 if hpack.len() > end {
                     let frame_head = Head::new(head.kind(), head.flag() ^ END_HEADERS, head.stream_id())
                         .to_bytes(max_size);
@@ -681,7 +685,7 @@ fn encode_block(
     });
 }
 
-/// Encodes the pseudo headers and the fields of a header block.
+/// Encodes the pseudo-headers, then the regular fields, of a header block.
 fn encode_fields(
     pseudo: &PseudoHeaders,
     fields: &HeaderMap,
@@ -1203,6 +1207,60 @@ mod tests {
             "Headers { stream_id: StreamId(3), flags: (0x4: END_HEADERS), \
              pseudo: PseudoHeaders { method: Some(CONNECT), scheme: None, authority: None, \
              path: None, protocol: Some(\"websocket\"), status: None } }"
+        );
+    }
+
+    /// STATEMENT: `Headers::load` strips the pad length, priority fields and padding, leaving
+    /// only the header block fragment, and rejects a stream that depends on itself.
+    ///
+    /// HOW:
+    /// - Encode a `GET` request block, then build `PADDED` and `PRIORITY` payloads with pad
+    ///   length 3, a 5-octet priority and three padding octets around it.
+    /// - With a dependency on stream 3, load the payload on stream 1, assert the remaining
+    ///   source equals the encoded block, and decode it back to `Method::GET`.
+    /// - With a dependency on stream 1, assert `FrameError::InvalidDependencyId`.
+    #[test]
+    fn load_strips_padding_and_rejects_self_dependency() {
+        let pseudo = PseudoHeaders {
+            method: Some(Method::GET),
+            scheme: Some("https".into()),
+            path: Some("/".into()),
+            ..Default::default()
+        };
+        let mut dst = BytePages::default();
+        Headers::new(StreamId::from(1), pseudo, HeaderMap::new(), true).encode(
+            &mut hpack::Encoder::default(),
+            &mut dst,
+            16_384,
+        );
+        let mut buf = BytesMut::new();
+        while let Some(page) = dst.take() {
+            buf.extend_from_slice(&page.freeze());
+        }
+        let block = buf.freeze().slice(HEADER_LEN..);
+
+        let payload = |dependency: u8| {
+            let mut buf = BytesMut::new();
+            buf.extend_from_slice(&[3, 0, 0, 0, dependency, 15]);
+            buf.extend_from_slice(&block);
+            buf.extend_from_slice(&[0; 3]);
+            buf.freeze()
+        };
+        let flags = END_STREAM | END_HEADERS | PADDED | PRIORITY;
+        let head = Head::new(Kind::Headers, flags, StreamId::from(1));
+
+        let mut src = payload(3);
+        let mut hdrs = Headers::load(head, &mut src).unwrap();
+        assert_eq!(src, block);
+        hdrs.load_hpack(&mut src, &mut hpack::Decoder::new(4096), 100, 16_384)
+            .unwrap();
+        assert_eq!(hdrs.pseudo().method, Some(Method::GET));
+        assert!(hdrs.is_end_stream());
+
+        let mut src = payload(1);
+        assert_eq!(
+            Headers::load(head, &mut src).unwrap_err(),
+            FrameError::InvalidDependencyId
         );
     }
 }

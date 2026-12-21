@@ -12,25 +12,29 @@ use crate::frame;
 pub enum ServerError<Err> {
     /// Control service error.
     ///
-    /// Request handler errors are passed to the control service, if one is
-    /// set, as [`Control::Disconnect`](crate::Control::Disconnect) and close
-    /// the connection. This error is returned only if the control service
-    /// itself fails.
+    /// Publish service errors do not end up here. They are passed to the control service
+    /// as [`Control::Disconnect`](crate::Control::Disconnect), and close the connection.
+    /// This error is returned only if the control service itself fails.
     #[error("Control service error")]
     Service(Err),
-    /// HTTP/2 frame codec error.
+    /// HTTP/2 frame error.
+    ///
+    /// The server returns it for an invalid connection preface.
     #[error("Http/2 codec error: {0}")]
     Frame(#[from] frame::FrameError),
-    /// Request service initialization error.
+    /// Publish service initialization error.
     #[error("Publish service init error")]
     PublishService(Box<dyn Error>),
     /// Control service initialization error.
     #[error("Control service init error")]
     ControlService(Box<dyn Error>),
-    /// Handshake timeout
+    /// The connection preface was not received, or the services were not created, within
+    /// the handshake timeout.
+    ///
+    /// See [`ServiceConfig::set_handshake_timeout`](crate::ServiceConfig::set_handshake_timeout).
     #[error("Handshake timeout")]
     HandshakeTimeout,
-    /// Peer disconnection.
+    /// The transport failed or closed while reading the connection preface.
     #[error("Peer is disconnected, error: {0:?}")]
     Disconnected(Option<io::Error>),
 }

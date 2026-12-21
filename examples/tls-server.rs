@@ -10,9 +10,9 @@ use openssl::ssl::{self, AlpnError, SslFiletype, SslMethod};
 async fn main() -> std::io::Result<()> {
     let _ = env_logger::try_init();
 
-    // create self-signed certificates using:
-    //   openssl req -x509 -nodes -subj '/CN=localhost' -newkey rsa:4096 -keyout examples/key8.pem -out examples/cert.pem -days 365 -keyform PEM
-    //   openssl rsa -in examples/key8.pem -out examples/key.pem
+    // uses the test certificates; create a self-signed pair with:
+    //   openssl req -x509 -nodes -subj '/CN=localhost' -newkey rsa:4096 -keyout tests/key8.pem -out tests/cert.pem -days 365 -keyform PEM
+    //   openssl rsa -in tests/key8.pem -out tests/key.pem
     let mut builder = ssl::SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     builder
         .set_private_key_file("./tests/key.pem", SslFiletype::PEM)

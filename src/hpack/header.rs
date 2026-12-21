@@ -4,6 +4,9 @@ use ntex_http::{HeaderName, HeaderValue, Method, StatusCode};
 use super::{DecoderError, NeedMore};
 
 /// Header field represented for HPACK encoding or decoding.
+///
+/// `T` is the type of a regular field name. The encoder takes `Header<Option<HeaderName>>`,
+/// where a `None` name repeats the name of the previous header.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum Header<T = HeaderName> {
     /// Regular header field.
@@ -46,7 +49,8 @@ pub enum Name<'a> {
     Status,
 }
 
-// Called for every decoded header, LLVM does not inline it with `#[inline]`
+/// Returns the size of a regular field entry (RFC 7541 §4.1).
+// Called for every decoded header; LLVM does not inline it with `#[inline]`
 #[allow(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn len(name: &HeaderName, value: &HeaderValue) -> usize {
@@ -56,7 +60,9 @@ pub(super) fn len(name: &HeaderName, value: &HeaderValue) -> usize {
 }
 
 impl Header<Option<HeaderName>> {
-    /// Resolves an optional repeated name into a complete header.
+    /// Converts into a header with a name.
+    ///
+    /// Returns the value as the error if the name is `None`.
     pub fn reify(self) -> Result<Header, HeaderValue> {
         Ok(match self {
             Header::Field { name: Some(n), value } => Header::Field { name: n, value },
@@ -72,7 +78,7 @@ impl Header<Option<HeaderName>> {
 }
 
 impl Header {
-    /// Compacts the header data, so it does not retain a larger source buffer.
+    /// Compacts the header data so it does not retain a larger source buffer.
     pub(super) fn detach(self) -> Header {
         match self {
             Header::Field { name, value } => {
@@ -82,7 +88,7 @@ impl Header {
                     Header::Field { name, value }
                 } else {
                     let sensitive = value.is_sensitive();
-                    // the value is already valid, conversion cannot fail
+                    // The value is already valid, so the conversion cannot fail
                     let mut value = HeaderValue::from_shared(bytes).unwrap_or(value);
                     value.set_sensitive(sensitive);
                     Header::Field { name, value }
@@ -108,13 +114,18 @@ impl Header {
         }
     }
 
-    /// Parses a header name and value.
+    /// Parses a header from a name and a value.
+    ///
+    /// A name starting with `:` must be a known pseudo-header; other names must be
+    /// lowercase.
     pub fn new(name: &Bytes, value: Bytes) -> Result<Header, DecoderError> {
         Header::decode(name, value, &mut false)
     }
 
-    /// Parses a header name and value, `invalid` is set if a `:authority`,
-    /// `:scheme`, `:path` or `:protocol` value has a control character, space or DEL.
+    /// Parses a header from a name and a value.
+    ///
+    /// Sets `invalid` if a `:authority`, `:scheme`, `:path` or `:protocol` value has a
+    /// control character, space or DEL.
     pub(crate) fn decode(name: &Bytes, value: Bytes, invalid: &mut bool) -> Result<Header, DecoderError> {
         if name.is_empty() {
             return Err(DecoderError::NeedMore(NeedMore::UnexpectedEndOfStream));
@@ -139,7 +150,7 @@ impl Header {
     }
 
     /// Returns whether a `:authority`, `:scheme`, `:path` or `:protocol` value has
-    /// a control character, space or DEL, a block with it is malformed.
+    /// a control character, space or DEL. A block with such a value is malformed.
     #[inline]
     pub(crate) fn has_invalid_value(&self) -> bool {
         match self {
@@ -150,8 +161,10 @@ impl Header {
         }
     }
 
-    /// Returns the HPACK table size of this header.
-    // Called for every decoded header, LLVM does not inline it with `#[inline]`
+    /// Returns the size of this header as a dynamic table entry.
+    ///
+    /// The size is the length of the name and the value plus 32 (RFC 7541 §4.1).
+    // Called for every decoded header; LLVM does not inline it with `#[inline]`
     #[inline(always)]
     #[allow(clippy::len_without_is_empty, clippy::inline_always)]
     pub fn len(&self) -> usize {
@@ -172,24 +185,31 @@ impl Header {
         self.as_ref().name()
     }
 
-    /// Returns the encoded header value.
+    /// Returns the header value as bytes.
     #[inline]
     pub fn value_slice(&self) -> &[u8] {
         self.as_ref().value_slice()
     }
 
     /// Returns whether both headers have the same kind and value.
+    ///
+    /// The names of regular fields are not compared.
     #[inline]
     pub fn value_eq(&self, other: &Header) -> bool {
         self.as_ref().value_eq(other)
     }
 
     /// Returns whether the header value is marked sensitive.
+    ///
+    /// Pseudo-headers are never sensitive.
     pub fn is_sensitive(&self) -> bool {
         self.as_ref().is_sensitive()
     }
 
-    /// Returns whether the value should be omitted from the dynamic table.
+    /// Returns whether the encoder keeps this header out of the dynamic table.
+    ///
+    /// Applies to `:path` and to fields whose values vary per message or are sensitive,
+    /// such as `content-length`, `etag`, `authorization` and `cookie`.
     pub fn skip_value_index(&self) -> bool {
         self.as_ref().skip_value_index()
     }
@@ -225,7 +245,7 @@ pub(crate) enum HeaderRef<'a> {
 }
 
 impl<'a> HeaderRef<'a> {
-    /// Returns the HPACK table size of this header.
+    /// Returns the size of this header as a dynamic table entry (RFC 7541 §4.1).
     #[inline]
     pub(crate) fn len(self) -> usize {
         match self {
@@ -253,7 +273,7 @@ impl<'a> HeaderRef<'a> {
         }
     }
 
-    /// Returns the encoded header value.
+    /// Returns the header value as bytes.
     #[inline]
     pub(crate) fn value_slice(self) -> &'a [u8] {
         match self {
@@ -268,6 +288,8 @@ impl<'a> HeaderRef<'a> {
     }
 
     /// Returns whether both headers have the same kind and value.
+    ///
+    /// The names of regular fields are not compared.
     #[inline]
     pub(crate) fn value_eq(self, other: &Header) -> bool {
         match (self, other) {
@@ -293,7 +315,7 @@ impl<'a> HeaderRef<'a> {
         }
     }
 
-    /// Returns whether the value should be omitted from the dynamic table.
+    /// Returns whether the encoder keeps this header out of the dynamic table.
     pub(crate) fn skip_value_index(self) -> bool {
         use ntex_http::header;
 
@@ -356,8 +378,10 @@ impl Name<'_> {
         self.decode_entry(value, &mut false)
     }
 
-    /// Combines this name with a decoded value, `invalid` is set if a `:authority`,
-    /// `:scheme`, `:path` or `:protocol` value has a control character, space or DEL.
+    /// Combines this name with a decoded value.
+    ///
+    /// Sets `invalid` if a `:authority`, `:scheme`, `:path` or `:protocol` value has a
+    /// control character, space or DEL.
     pub(crate) fn decode_entry(self, value: Bytes, invalid: &mut bool) -> Result<Header, DecoderError> {
         match self {
             Name::Field(name) => Ok(Header::Field {
@@ -379,7 +403,7 @@ impl Name<'_> {
         }
     }
 
-    /// Returns the encoded header name.
+    /// Returns the header name as bytes, with a leading `:` for pseudo-headers.
     pub fn as_slice(&self) -> &[u8] {
         match *self {
             Name::Field(ref name) => name.as_ref(),
@@ -393,21 +417,21 @@ impl Name<'_> {
     }
 }
 
-/// Returns whether a field value starts or ends with SP or HTAB, RFC 9113 §8.2.1
-/// forbids it.
+/// Returns whether a field value starts or ends with SP or HTAB, which RFC 9113 §8.2.1
+/// forbids.
 #[inline]
 pub(crate) fn has_edge_whitespace(value: &[u8]) -> bool {
     matches!(value, [b' ' | b'\t', ..] | [.., b' ' | b'\t'])
 }
 
-/// Converts a decoded `:authority`, `:scheme`, `:path` or `:protocol` value,
-/// `invalid` is set if it has a control character, space or DEL.
+/// Converts a decoded `:authority`, `:scheme`, `:path` or `:protocol` value to a string.
 ///
-/// RFC 9113 §8.2.1 forbids NUL, CR, LF and surrounding whitespace in field values,
-/// and none of these pseudo-headers allows a space, so any of them is rejected.
-/// A value of visible ASCII needs no other check, it is valid UTF-8.
+/// Fails if the value is not valid UTF-8. Sets `invalid` if the value has a control
+/// character, space or DEL. RFC 9113 §8.2.1 forbids NUL, CR, LF and surrounding
+/// whitespace in field values, and none of these pseudo-headers allows a space.
 #[inline]
 pub(crate) fn pseudo_value(value: Bytes, invalid: &mut bool) -> Result<ByteString, DecoderError> {
+    // Visible ASCII is valid UTF-8 and needs no other check
     if is_visible_ascii(&value) {
         // SAFETY: bytes 0x21..=0x7e are valid UTF-8
         Ok(unsafe { ByteString::from_bytes_unchecked(value) })
@@ -423,7 +447,7 @@ const HI: u64 = u64::from_ne_bytes([0x80; 8]);
 
 /// Returns whether a pseudo-header value has no control character, space or DEL.
 pub(crate) fn is_valid_pseudo_value(value: &[u8]) -> bool {
-    // a high bit is set if a byte is below 0x21 or is 0x7f
+    // A high bit is set if a byte is below 0x21 or is 0x7f. Bytes from 0x80 are allowed.
     all_words(value, |x| {
         let del = x ^ (LO * 0x7f);
         ((x.wrapping_sub(LO * 0x21) & !x) | (del.wrapping_sub(LO) & !del)) & HI
@@ -432,16 +456,16 @@ pub(crate) fn is_valid_pseudo_value(value: &[u8]) -> bool {
 
 /// Returns whether all bytes are in 0x21..=0x7e.
 fn is_visible_ascii(value: &[u8]) -> bool {
-    // the subtraction sets a high bit for a byte below 0x21 or 0xff, the
+    // The subtraction sets a high bit for a byte below 0x21 or above 0xa0, the
     // addition for 0x7f..=0xfe
     all_words(value, |x| (x.wrapping_sub(LO * 0x21) | x.wrapping_add(LO)) & HI)
 }
 
-/// Returns whether `bad` is zero for all words of the value, `bad` must be
-/// zero for a word of `a` bytes.
+/// Returns whether `bad` returns zero for every word of `value`.
 ///
-/// The value is checked 8 bytes at a time, values are mostly shorter than a
-/// vectorized loop needs.
+/// `bad` must return zero for a word of `a` bytes, used to pad values shorter than 4 bytes.
+/// The value is checked 8 bytes at a time; values are mostly too short for a vectorized
+/// loop.
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn all_words(value: &[u8], bad: impl Fn(u64) -> u64) -> bool {
@@ -456,7 +480,7 @@ fn all_words(value: &[u8], bad: impl Fn(u64) -> u64) -> bool {
 
     let len = value.len();
     if len >= 8 {
-        // the last word overlaps the previous one, there is no byte-wise tail
+        // The last word overlaps the previous one, so there is no byte-wise tail
         let mut acc = bad(word(&value[len - 8..]));
         for chunk in value[..len - 1].as_chunks::<8>().0 {
             acc |= bad(u64::from_ne_bytes(*chunk));
@@ -465,8 +489,8 @@ fn all_words(value: &[u8], bad: impl Fn(u64) -> u64) -> bool {
     } else if len >= 4 {
         bad(half(value) | (half(&value[len - 4..]) << 32)) == 0
     } else if len > 0 {
-        // the first, middle and last bytes are all bytes of a shorter value,
-        // the rest of the word is filled with a valid byte
+        // The first, middle and last bytes cover a value shorter than 4 bytes.
+        // The rest of the word is filled with a valid byte.
         let x = u64::from(value[0])
             | (u64::from(value[len / 2]) << 8)
             | (u64::from(value[len - 1]) << 16)

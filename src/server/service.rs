@@ -15,8 +15,10 @@ use super::ServerError;
 
 type ControlFactory<St, PErr, Err> = PipelineFactory<St, Control<PErr>, ControlAck, Err, Box<dyn Error>>;
 
-// The dispatcher service can outlive its driver through detached publish calls.
-// Dropped after the protocol dispatcher, no frames are decoded or encoded anymore.
+// Disconnects the streams and releases connection state when serving ends or is
+// cancelled. The dispatcher service can outlive the I/O dispatcher through detached
+// publish calls; the guard is dropped after the I/O dispatcher, when no frames are
+// decoded or encoded anymore.
 struct DisconnectGuard<'a>(&'a Connection);
 
 impl Drop for DisconnectGuard<'_> {
@@ -29,8 +31,8 @@ impl Drop for DisconnectGuard<'_> {
 #[derive(Debug)]
 /// HTTP/2 server service.
 ///
-/// Serves one transport per call, the transport must be ready for the
-/// HTTP/2 connection preface, see the [crate docs](crate#server) for the
+/// Serves one transport per call. The transport must be ready for the
+/// HTTP/2 connection preface. See the [crate docs](crate#server) for the
 /// message flow.
 pub struct Server<Req, PErr, Err>
 where
@@ -47,7 +49,7 @@ where
     Req::State: Clone,
     PErr: fmt::Debug + 'static,
 {
-    /// Creates a server with the specified request service factory.
+    /// Creates a server with the specified publish service factory.
     ///
     /// The publish service is created once per connection and is called with
     /// a [`Message`] for every event of peer-initiated streams. Control events
@@ -77,7 +79,8 @@ where
     ///
     /// The control service is created once per connection, after the publish
     /// service. Without a control service, every event gets the default
-    /// acknowledgment, [`Control::ack`].
+    /// acknowledgment, [`Control::ack`]. If the control service fails, serving the
+    /// connection fails with [`ServerError::Service`].
     #[must_use]
     pub fn control<S>(
         self,
@@ -105,9 +108,12 @@ where
     /// Runs one HTTP/2 server connection.
     ///
     /// Reads the connection preface, creates the publish and the optional
-    /// control services and serves the connection until it is closed. The
-    /// preface and the services creation are limited by
+    /// control services and serves the connection until it is closed. Reading the
+    /// preface and creating the services are limited by
     /// [`ServiceConfig::set_handshake_timeout`](crate::ServiceConfig::set_handshake_timeout).
+    ///
+    /// After [`ServiceConfig::shutdown`](crate::ServiceConfig::shutdown) is requested on the
+    /// thread, the connection sends `GOAWAY` and closes after its open streams complete.
     ///
     /// Dropping this future disconnects open streams and wakes their waiters.
     /// Cancellation does not wait for asynchronous service shutdown.
@@ -200,8 +206,8 @@ async fn read_preface<Err>(io: &IoBoxed) -> Result<(), ServerError<Err>> {
 }
 
 thread_local! {
-    /// Readiness waiters are used only by client connections, server
-    /// connections of a thread share one pool instead of allocating each.
+    /// Readiness waiters are used only by client connections. Server
+    /// connections of a thread share one pool instead of allocating one each.
     static POOL: pool::Pool<()> = pool::new();
 }
 
@@ -209,7 +215,7 @@ thread_local! {
 ///
 /// Reads the connection preface within the handshake timeout, then serves
 /// the connection like [`Server::run`] with already created publish and
-/// control services. The configuration is taken from the transport's
+/// control services. The [`ServiceConfig`] is taken from the transport's
 /// shared configuration.
 ///
 /// Dropping this future disconnects open streams and wakes their waiters.
