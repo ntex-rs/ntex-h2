@@ -1,7 +1,7 @@
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
 use std::{cell::Cell, cell::RefCell, fmt, io, mem};
-use std::{collections::VecDeque, future::poll_fn, time::Instant};
+use std::{collections::VecDeque, future::poll_fn, time::Duration, time::Instant};
 
 use ntex_bytes::{BytePages, ByteString, Bytes};
 use ntex_error::Error;
@@ -1664,6 +1664,23 @@ struct Pending(Cell<Option<Box<PendingInner>>>);
 struct PendingInner {
     ids: HashSet<StreamId>,
     queue: VecDeque<(StreamId, Instant)>,
+    duration: Duration,
+}
+
+impl PendingInner {
+    /// Forgets ids retained for longer than the reset duration.
+    fn expire(&mut self, current_time: Instant) {
+        if let Some(max_time) = current_time.checked_sub(self.duration) {
+            while let Some(item) = self.queue.front() {
+                if item.1 < max_time {
+                    self.ids.remove(&item.0);
+                    self.queue.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 impl Pending {
@@ -1680,8 +1697,10 @@ impl Pending {
             Box::new(PendingInner {
                 ids: HashSet::default(),
                 queue: VecDeque::with_capacity(config.reset_max.min(16)),
+                duration: config.reset_duration,
             })
         });
+        inner.duration = config.reset_duration;
 
         // a repeated reset refreshes the entry, a stale duplicate would
         // forget the id early
@@ -1692,18 +1711,7 @@ impl Pending {
         }
 
         let current_time = now();
-
-        // remove old ids
-        if let Some(max_time) = current_time.checked_sub(config.reset_duration) {
-            while let Some(item) = inner.queue.front() {
-                if item.1 < max_time {
-                    inner.ids.remove(&item.0);
-                    inner.queue.pop_front();
-                } else {
-                    break;
-                }
-            }
-        }
+        inner.expire(current_time);
 
         // shrink size of ids
         while inner.queue.len() >= config.reset_max {
@@ -1721,6 +1729,7 @@ impl Pending {
         let Some(mut inner) = self.0.take() else {
             return false;
         };
+        inner.expire(now());
         let removed = inner.ids.remove(&id);
         if removed {
             for idx in 0..inner.queue.len() {
@@ -1735,9 +1744,10 @@ impl Pending {
     }
 
     fn is_pending(&self, id: StreamId) -> bool {
-        let Some(inner) = self.0.take() else {
+        let Some(mut inner) = self.0.take() else {
             return false;
         };
+        inner.expire(now());
         let pending = inner.ids.contains(&id);
         self.0.set(Some(inner));
         pending
@@ -2051,6 +2061,28 @@ mod tests {
         pending.add(id, &config);
 
         assert!(pending.is_pending(id));
+    }
+
+    /// STATEMENT: Reset history forgets an ID once the reset duration has elapsed, even when no
+    /// other ID is added.
+    ///
+    /// HOW:
+    /// - Set `reset_duration` to 50 ms and add one stream ID to each of two `Pending` histories.
+    /// - Wait 100 ms, then verify `is_pending` no longer reports the ID in the first history and
+    ///   `remove` no longer finds it in the second.
+    #[ntex::test]
+    async fn test_pending_reset_expiry() {
+        let mut config = ServiceConfig::new();
+        config.reset_duration = Duration::from_millis(50);
+        let id = frame::StreamId::CLIENT;
+        let (pending1, pending2) = (super::Pending::default(), super::Pending::default());
+        pending1.add(id, &config);
+        pending2.add(id, &config);
+        assert!(pending1.is_pending(id));
+
+        sleep(Millis(100)).await;
+        assert!(!pending1.is_pending(id));
+        assert!(!pending2.remove(id));
     }
 
     /// STATEMENT: Duplicate reset IDs do not consume history slots or evict a newly reinserted

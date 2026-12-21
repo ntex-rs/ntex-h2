@@ -79,6 +79,10 @@
   invalid preface error. Before, the frame was skipped and the next frame was
   checked as the first one (RFC 9113 §3.4)
 
+* Forget a reset stream once the reset stream duration has elapsed. Before, it
+  was only forgotten when another stream was reset, so its late frames were
+  still ignored
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and
