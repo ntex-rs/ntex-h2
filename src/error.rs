@@ -288,7 +288,8 @@ pub enum OperationError {
 
     /// The stream ID space is overflowed
     ///
-    /// A new connection is needed.
+    /// Returned for a reservation opened after the connection used its last
+    /// stream ID. A new connection is needed.
     #[error("The stream ID space is overflowed")]
     OverflowedStreamId,
 

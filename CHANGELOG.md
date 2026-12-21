@@ -92,6 +92,11 @@
   window overflow or a server's `SETTINGS_ENABLE_PUSH=1` was missed
   (RFC 9113 §6.5.3)
 
+* Start a graceful disconnect once a client connection uses its last stream
+  ID, so pools replace it. Before, the last ID was never used and the
+  connection stayed ready while every request failed with
+  `OverflowedStreamId` (RFC 9113 §5.1.1)
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and
