@@ -87,6 +87,11 @@
   peer changes `SETTINGS_INITIAL_WINDOW_SIZE`. Before, the change could
   overflow it and fail the connection (RFC 9113 §6.9.2)
 
+* Apply repeated values of a setting in one SETTINGS frame in order. Before,
+  only the last value was used, so an earlier smaller header table size, a
+  window overflow or a server's `SETTINGS_ENABLE_PUSH=1` was missed
+  (RFC 9113 §6.5.3)
+
 ## [4.9.0] - 2026-12-18
 
 * Update `ntex-bytes` to 1.18 and use `SpareWriter`, `PageWriter`, and

@@ -394,6 +394,35 @@ async fn client_settings_header_table_size() {
     assert_eq!(payload.first(), Some(&0x20));
 }
 
+/// STATEMENT: A client signals the smallest of repeated `SETTINGS_HEADER_TABLE_SIZE` values
+/// before the last one (RFC 7541 §4.2, RFC 9113 §6.5.3).
+///
+/// HOW:
+/// - Send one `Settings` frame with `SETTINGS_HEADER_TABLE_SIZE` of 0 followed by 4096 to an
+///   in-memory client and allow it to process the frame.
+/// - Send a request and verify its header block starts with size updates for 0 and 4096.
+#[ntex::test]
+async fn client_settings_repeated_header_table_size() {
+    let (cli, srv) = IoTest::create();
+    srv.remote_buffer_cap(1024 * 1024);
+    let client = support::start_client(cli);
+
+    // SETTINGS_HEADER_TABLE_SIZE = 0, then 4096
+    srv.write([0, 0, 12, 4, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0x10, 0]);
+    sleep(Millis(50)).await;
+    let _ = srv.read_any();
+
+    let _ = client
+        .send(Method::GET, "/".into(), HeaderMap::new(), true)
+        .await
+        .unwrap();
+    sleep(Millis(50)).await;
+
+    let bytes = srv.read_any();
+    let payload = frame_payload(&bytes, 1, 1);
+    assert_eq!(payload[..4], [0x20, 0x3f, 0xe1, 0x1f]);
+}
+
 /// STATEMENT: A server honors a peer setting that disables the HPACK dynamic table.
 ///
 /// HOW:

@@ -16,6 +16,11 @@ pub struct Settings {
     max_frame_size: Option<u32>,
     max_header_list_size: Option<u32>,
     enable_connect_protocol: Option<u32>,
+    // Values replaced by a later value of the same setting in the frame, set
+    // only when they differ from the last value (RFC 9113 §6.5.3)
+    min_header_table_size: Option<u32>,
+    max_initial_window_size: Option<u32>,
+    replaced_enable_push: bool,
 }
 
 /// An enum that lists all valid settings that can be sent in a SETTINGS
@@ -142,6 +147,22 @@ impl Settings {
         self.header_table_size
     }
 
+    /// Returns the smallest `HEADER_TABLE_SIZE` of the frame, if smaller than the last value.
+    pub(crate) fn min_header_table_size(&self) -> Option<u32> {
+        self.min_header_table_size
+    }
+
+    /// Returns the largest `INITIAL_WINDOW_SIZE` of the frame, if larger than the last value.
+    #[allow(clippy::cast_possible_wrap)]
+    pub(crate) fn max_initial_window_size(&self) -> Option<i32> {
+        self.max_initial_window_size.map(|v| v as i32)
+    }
+
+    /// Returns `true` if any `ENABLE_PUSH` value of the frame enables push.
+    pub(crate) fn has_enable_push(&self) -> bool {
+        self.enable_push == Some(1) || self.replaced_enable_push
+    }
+
     /*
     pub fn set_header_table_size(&mut self, size: Option<u32>) {
         self.header_table_size = size;
@@ -178,14 +199,21 @@ impl Settings {
         let mut settings = Settings::default();
         debug_assert!(!settings.flags.is_ack());
 
+        // a setting can repeat, its values apply in order (RFC 9113 §6.5.3)
+        let mut min_table_size = u32::MAX;
+        let mut max_window_size = 0;
+        let mut push = false;
+
         for raw in payload.chunks(6) {
             match Setting::load(raw) {
                 Some(Setting::HeaderTableSize(val)) => {
                     settings.header_table_size = Some(val);
+                    min_table_size = min_table_size.min(val);
                 }
                 Some(Setting::EnablePush(val)) => match val {
                     0 | 1 => {
                         settings.enable_push = Some(val);
+                        push |= val == 1;
                     }
                     _ => {
                         return Err(FrameError::InvalidSettingValue);
@@ -199,6 +227,7 @@ impl Settings {
                         return Err(FrameError::InvalidInitialWindowSize);
                     }
                     settings.initial_window_size = Some(val);
+                    max_window_size = max_window_size.max(val);
                 }
                 Some(Setting::MaxFrameSize(val)) => {
                     if (DEFAULT_MAX_FRAME_SIZE..=MAX_MAX_FRAME_SIZE).contains(&val) {
@@ -221,6 +250,15 @@ impl Settings {
                 None => {}
             }
         }
+
+        // frames without changed repeats stay equal to built settings
+        if settings.header_table_size.is_some_and(|v| min_table_size < v) {
+            settings.min_header_table_size = Some(min_table_size);
+        }
+        if settings.initial_window_size.is_some_and(|v| max_window_size > v) {
+            settings.max_initial_window_size = Some(max_window_size);
+        }
+        settings.replaced_enable_push = push && settings.enable_push == Some(0);
 
         Ok(settings)
     }

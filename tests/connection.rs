@@ -1404,6 +1404,41 @@ async fn test_settings_window_overflow() {
     assert!(io.recv(&codec).await.unwrap().is_none());
 }
 
+/// STATEMENT: Repeated `SETTINGS_INITIAL_WINDOW_SIZE` values apply in order, so a window
+/// overflow caused by an earlier value is a connection error even when the last value causes
+/// none (RFC 9113 §6.5.3, §6.9.2).
+///
+/// HOW:
+/// - Open a raw stream and grow the server send window to `MAX_INITIAL_WINDOW_SIZE` with a
+///   `WindowUpdate`.
+/// - Send one raw `Settings` frame that sets the initial window one byte above the default,
+///   then back to the default.
+/// - Assert the next frame is `GoAway` with `Reason::FLOW_CONTROL_ERROR`, rather than a
+///   settings acknowledgement, and verify EOF.
+#[ntex::test]
+async fn test_settings_repeated_window_overflow() {
+    let srv = start_idle_server(ServiceConfig::new()).await;
+    let (io, codec) = open_raw_stream(&srv).await;
+
+    let upd = frame::WindowUpdate::new(
+        frame::StreamId::CLIENT,
+        frame::MAX_INITIAL_WINDOW_SIZE as u32 - frame::DEFAULT_INITIAL_WINDOW_SIZE as u32,
+    );
+    io.send(upd.into(), &codec).await.unwrap();
+
+    // INITIAL_WINDOW_SIZE = 65536, then 65535
+    let _ = io.with_write_src(|buf| {
+        buf.extend_from_slice(&[
+            0, 0, 12, 4, 0, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 4, 0, 0, 0xff, 0xff,
+        ]);
+    });
+    io.flush(true).await.unwrap();
+
+    let res = goaway(io.recv(&codec).await.unwrap().unwrap());
+    assert_eq!(res.reason(), Reason::FLOW_CONTROL_ERROR);
+    assert!(io.recv(&codec).await.unwrap().is_none());
+}
+
 /// Sends `count` DATA frames of `size` bytes on the client stream.
 async fn send_data(io: &IoBoxed, codec: &Codec, count: usize, size: usize) {
     for _ in 0..count {

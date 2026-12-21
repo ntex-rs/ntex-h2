@@ -1262,9 +1262,7 @@ impl RecvHalfConnection {
                 return Err(Either::Right(stream_errors));
             }
         } else {
-            if settings.is_push_enabled() == Some(true)
-                && !self.0.flags.get().contains(ConnectionFlags::SERVER)
-            {
+            if settings.has_enable_push() && !self.0.flags.get().contains(ConnectionFlags::SERVER) {
                 proto_err!(conn: "server sent SETTINGS_ENABLE_PUSH=1");
                 return Err(Either::Left(Error::new(
                     ConnectionError::UnexpectedEnablePush,
@@ -1279,6 +1277,10 @@ impl RecvHalfConnection {
                 self.0.remote_frame_size.set(max);
             }
             if let Some(max) = settings.header_table_size() {
+                // a smaller earlier value must be signaled too (RFC 7541 §4.2)
+                if let Some(min) = settings.min_header_table_size() {
+                    self.0.codec.set_send_header_table_size(min as usize);
+                }
                 self.0.codec.set_send_header_table_size(max as usize);
             }
             // until the first SETTINGS the peer's limit is assumed, without
@@ -1315,9 +1317,13 @@ impl RecvHalfConnection {
                 log::trace!("Update remote initial window size to {val} from {old_val}");
 
                 // RFC 9113 §6.9.2, a window overflow caused by the change is
-                // a connection error of type FLOW_CONTROL_ERROR
-                let upd = val - old_val;
-                if upd != 0 {
+                // a connection error of type FLOW_CONTROL_ERROR. Repeated values
+                // apply in order (§6.5.3), windows peak at the largest one.
+                let peak = settings.max_initial_window_size().unwrap_or(val);
+                for upd in [peak - old_val, val - peak] {
+                    if upd == 0 {
+                        continue;
+                    }
                     for stream in self.0.streams.borrow().values() {
                         if stream.update_send_window(upd).is_err() {
                             proto_err!(conn: "initial window size overflows {:?}", stream.id());
@@ -2849,6 +2855,39 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// STATEMENT: A client rejects `SETTINGS_ENABLE_PUSH=1` from the server even when a later
+    /// value in the same frame disables push (RFC 9113 §6.5.2, §6.5.3).
+    ///
+    /// HOW:
+    /// - Send one `Settings` frame with `SETTINGS_ENABLE_PUSH` of 1 followed by 0 to an
+    ///   in-memory client.
+    /// - Verify the client answers with `GoAway` carrying `Reason::PROTOCOL_ERROR`, without a
+    ///   settings acknowledgment, and closes.
+    #[ntex::test]
+    async fn test_client_rejects_replaced_enable_push() {
+        let (io, srv) = ntex::io::testing::IoTest::create();
+        srv.remote_buffer_cap(1024 * 1024);
+        let cfg = SharedCfg::new("CLI").build();
+        let client = h2::client::SimpleClient::new(Io::new(io, cfg), false, "localhost".into());
+
+        // ENABLE_PUSH = 1, then 0
+        srv.write([0, 0, 12, 4, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0]);
+        sleep(Millis(50)).await;
+
+        let frames = client_frames(&srv, &Codec::default());
+        assert!(
+            !frames
+                .iter()
+                .any(|f| matches!(f, frame::Frame::Settings(s) if s.is_ack()))
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|f| matches!(f, frame::Frame::GoAway(g) if g.reason() == Reason::PROTOCOL_ERROR))
+        );
+        assert!(client.is_closed());
     }
 
     /// STATEMENT: Oversized request headers fail locally without consuming a stream ID.
