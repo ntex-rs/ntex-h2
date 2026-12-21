@@ -1,6 +1,6 @@
 # Changes
 
-## [4.10.0] - 2026-12-20
+## [4.10.0] - 2026-12-21
 
 * Send the final response `HEADERS` or empty `DATA` frame of the last stream
   before a graceful disconnect closes the connection. Before, the frame was
@@ -82,6 +82,10 @@
 * Forget a reset stream once the reset stream duration has elapsed. Before, it
   was only forgotten when another stream was reset, so its late frames were
   still ignored
+
+* Do not adjust the send window of a stream that sent `END_STREAM` when the
+  peer changes `SETTINGS_INITIAL_WINDOW_SIZE`. Before, the change could
+  overflow it and fail the connection (RFC 9113 §6.9.2)
 
 ## [4.9.0] - 2026-12-18
 

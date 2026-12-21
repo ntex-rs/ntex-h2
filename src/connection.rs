@@ -5141,6 +5141,50 @@ mod tests {
         assert_eq!(stream2.stream().available_send_capacity(), 20);
     }
 
+    /// STATEMENT: `SETTINGS_INITIAL_WINDOW_SIZE` does not adjust, and cannot overflow, the send
+    /// window of a stream that sent `END_STREAM`, while a stream that can still send is adjusted
+    /// (RFC 9113 §6.9.2).
+    ///
+    /// HOW:
+    /// - With a ten-byte initial window, send a GET with end-of-stream on stream 1, and a POST on
+    ///   stream 3 whose response ends with `END_STREAM`.
+    /// - Grant stream 1 one more byte, then raise the initial window to
+    ///   `MAX_INITIAL_WINDOW_SIZE`, which would overflow the window of stream 1.
+    /// - Verify the client acknowledges both settings frames without `GoAway` and stays open, and
+    ///   that stream 3 gained capacity up to the connection window.
+    #[ntex::test]
+    async fn test_settings_skip_closed_send_window() {
+        let (client, srv) = window_client(10).await;
+        let codec = Codec::default();
+        let (_stream1, _recv1) = client
+            .send(Method::GET, "/".into(), HeaderMap::default(), true)
+            .await
+            .unwrap();
+        let (stream3, _recv3) = client
+            .send(Method::POST, "/".into(), HeaderMap::default(), false)
+            .await
+            .unwrap();
+
+        // HEADERS(:status 200, END_STREAM) for stream 3
+        srv.write([0, 0, 1, 1, 5, 0, 0, 0, 3, 0x88]);
+        srv.write(window_update_frame(1, 1));
+        srv.write(initial_window_frame(frame::MAX_INITIAL_WINDOW_SIZE as u32));
+        sleep(Millis(50)).await;
+
+        let frames = client_frames(&srv, &codec);
+        let acks = frames
+            .iter()
+            .filter(|f| matches!(f, frame::Frame::Settings(s) if s.is_ack()));
+        assert_eq!(acks.count(), 2);
+        assert!(!frames.iter().any(|f| matches!(f, frame::Frame::GoAway(_))));
+        assert!(!client.is_closed());
+        // the stream window is bounded by the connection window
+        assert_eq!(
+            stream3.stream().available_send_capacity(),
+            frame::DEFAULT_INITIAL_WINDOW_SIZE as u32
+        );
+    }
+
     /// STATEMENT: Empty nonfinal payloads send nothing and neither wait for nor consume flow-
     /// control capacity.
     ///

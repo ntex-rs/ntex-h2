@@ -836,6 +836,10 @@ impl StreamRef {
     }
 
     pub(crate) fn update_send_window(&self, upd: i32) -> Result<(), Error<StreamError>> {
+        // only streams that can still send have an active window (RFC 9113 §6.9.2)
+        if self.0.send.get().is_closed() {
+            return Ok(());
+        }
         let orig = self.0.send_window.get();
         let window = match upd.cmp(&0) {
             cmp::Ordering::Less => orig.dec(upd.unsigned_abs()), // We must decrease the (remote) window
