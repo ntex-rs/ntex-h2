@@ -328,6 +328,35 @@ fn settings_roundtrip() {
     assert!(format!("{decoded:?}").contains("ACK"));
 }
 
+/// STATEMENT: A decoded `Settings` frame that repeats a value unchanged equals the settings
+/// built with its last values, while a changed repeat keeps the last value.
+///
+/// HOW:
+/// - Decode `SETTINGS_ENABLE_PUSH` and `SETTINGS_INITIAL_WINDOW_SIZE` each repeated with the
+///   same value, and assert equality with settings built from those values.
+/// - Decode an initial window of 20 followed by 10, and assert it reports 10.
+#[test]
+fn settings_repeated_values() {
+    let mut payload = setting(2, 1);
+    payload.extend_from_slice(&setting(4, 10));
+    payload.extend_from_slice(&setting(2, 1));
+    payload.extend_from_slice(&setting(4, 10));
+    let Some(Frame::Settings(decoded)) = decode(raw_frame(4, 0, 0, &payload)).unwrap() else {
+        panic!("expected settings")
+    };
+    let mut settings = frame::Settings::default();
+    settings.set_enable_push(true);
+    settings.set_initial_window_size(Some(10));
+    assert_eq!(decoded, settings);
+
+    let mut payload = setting(4, 20);
+    payload.extend_from_slice(&setting(4, 10));
+    let Some(Frame::Settings(decoded)) = decode(raw_frame(4, 0, 0, &payload)).unwrap() else {
+        panic!("expected settings")
+    };
+    assert_eq!(decoded.initial_window_size(), Some(10));
+}
+
 /// STATEMENT: Control frames preserve payloads and reasons while ignoring the reserved window-
 /// update bit.
 ///
