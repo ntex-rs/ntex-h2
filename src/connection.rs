@@ -48,7 +48,8 @@ pub(crate) struct ConnectionState {
     recv_window: Cell<Window>,
     // received but not yet consumed data
     recv_size: Cell<u32>,
-    next_stream_id: Cell<StreamId>,
+    // raw id, above `StreamId::MAX` once the last local stream id is used
+    next_stream_id: Cell<u32>,
     streams: RefCell<HashMap<StreamId, StreamRef>>,
     // most streams open since the connection was last idle
     streams_peak: Cell<usize>,
@@ -179,7 +180,7 @@ impl Connection {
             go_away_last_id: Cell::new(None),
             readiness: RefCell::new(VecDeque::new()),
             on_capacity: Cell::new(None),
-            next_stream_id: Cell::new(StreamId::CLIENT),
+            next_stream_id: Cell::new(StreamId::CLIENT.into()),
             local_config: config,
             local_max_concurrent_streams: Cell::new(Some(consts::DEFAULT_REMOTE_MAX_CONCURRENT_STREAMS)),
             local_pending_reset: Pending::default(),
@@ -676,17 +677,20 @@ impl Connection {
         };
         self.check_header_list_size(&pseudo, &headers)?;
 
-        let stream = {
-            let id = self.0.next_stream_id.get();
-            let next_id = id
-                .next_id()
-                .map_err(|_| Error::new(OperationError::OverflowedStreamId, self.service()))?;
-            self.0.next_stream_id.set(next_id);
-            let stream = StreamRef::new(id, false, self.clone());
-            self.0.streams.borrow_mut().insert(id, stream.clone());
-            stream
-        };
-        stream.send_headers(Headers::new(stream.id(), pseudo, headers, eof));
+        let next = self.0.next_stream_id.get();
+        if next > StreamId::MAX.into() {
+            return Err(Error::new(OperationError::OverflowedStreamId, self.service()));
+        }
+        let id = StreamId::from(next);
+        self.0.next_stream_id.set(next + 2);
+        let stream = StreamRef::new(id, false, self.clone());
+        self.0.streams.borrow_mut().insert(id, stream.clone());
+        stream.send_headers(Headers::new(id, pseudo, headers, eof));
+
+        // new streams need a new connection (RFC 9113 §5.1.1)
+        if id == StreamId::MAX {
+            self.disconnect_when_ready();
+        }
         Ok(stream.into_stream())
     }
 
@@ -773,7 +777,7 @@ impl ConnectionState {
         if id.is_client_initiated() == self.flags.get().contains(ConnectionFlags::SERVER) {
             id <= self.last_id.get()
         } else {
-            id < self.next_stream_id.get()
+            u32::from(id) < self.next_stream_id.get()
         }
     }
 
@@ -1126,7 +1130,7 @@ impl RecvHalfConnection {
             } else {
                 err("Invalid id in received headers frame (stream closed or ID reused)")
             }
-        } else if id >= self.0.next_stream_id.get() && self.0.err_unknown_streams() {
+        } else if u32::from(id) >= self.0.next_stream_id.get() && self.0.err_unknown_streams() {
             err("Invalid id in received headers frame (idle stream)")
         } else if self.0.local_pending_reset.is_pending(id) {
             Ok(UntrackedHeaders::Ignore)
@@ -2888,6 +2892,120 @@ mod tests {
                 .any(|f| matches!(f, frame::Frame::GoAway(g) if g.reason() == Reason::PROTOCOL_ERROR))
         );
         assert!(client.is_closed());
+    }
+
+    /// STATEMENT: The last client stream ID opens a stream and starts a graceful disconnect, so
+    /// new requests fail with `Disconnecting` and an earlier reservation with
+    /// `OverflowedStreamId`, while the last stream completes (RFC 9113 §5.1.1).
+    ///
+    /// HOW:
+    /// - Reserve a stream, send a request on stream 1, then move the next stream ID to
+    ///   `StreamId::MAX`.
+    /// - Send a request and verify it uses `StreamId::MAX`, and that the client is disconnecting
+    ///   and neither ready nor reservable.
+    /// - Verify another request fails with `OperationError::Disconnecting` and the reservation
+    ///   with `OperationError::OverflowedStreamId`.
+    /// - Answer both streams and verify the last stream receives its response and the
+    ///   connection closes.
+    #[ntex::test]
+    async fn test_last_stream_id_disconnects() {
+        let (io, srv) = ntex::io::testing::IoTest::create();
+        srv.remote_buffer_cap(1024 * 1024);
+        let cfg = SharedCfg::new("CLI").build();
+        let client = h2::client::SimpleClient::new(Io::new(io, cfg), false, "localhost".into());
+        srv.write([0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        sleep(Millis(50)).await;
+
+        let reservation = client.reserve().unwrap();
+        let (snd1, rcv1) = client
+            .send(Method::GET, "/".into(), HeaderMap::default(), true)
+            .await
+            .unwrap();
+        let max = frame::StreamId::MAX;
+        snd1.stream().0.con.0.next_stream_id.set(max.into());
+
+        let (snd, rcv) = client
+            .send(Method::GET, "/".into(), HeaderMap::default(), true)
+            .await
+            .unwrap();
+        assert_eq!(snd.stream().id(), max);
+        assert!(client.is_disconnecting());
+        assert!(!client.is_ready());
+        assert!(client.reserve().is_none());
+
+        let err = client
+            .send(Method::GET, "/".into(), HeaderMap::default(), true)
+            .await
+            .unwrap_err();
+        assert!(matches!(&*err, h2::OperationError::Disconnecting));
+        let err = reservation
+            .send(Method::GET, "/".into(), HeaderMap::default(), true)
+            .unwrap_err();
+        assert!(matches!(&*err, h2::OperationError::OverflowedStreamId));
+
+        // HEADERS(:status 200, END_STREAM) for stream 1 and the last stream
+        srv.write([0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88]);
+        srv.write([0, 0, 1, 1, 5, 0x7f, 0xff, 0xff, 0xff, 0x88]);
+        let msg = rcv.recv().await.unwrap();
+        assert!(matches!(msg.kind(), h2::MessageKind::Headers { eof: true, .. }));
+        drop((snd1, rcv1, snd, rcv));
+
+        ntex::time::timeout(Millis(1_000), async {
+            while !client.is_closed() {
+                sleep(Millis(10)).await;
+            }
+        })
+        .await
+        .expect("connection is not closed");
+    }
+
+    /// STATEMENT: A pool replaces a connection that used its last client stream ID, so the next
+    /// request succeeds on a new connection instead of failing (RFC 9113 §5.1.1).
+    ///
+    /// HOW:
+    /// - Build a pool over in-memory connections, send a request, then move that connection's
+    ///   next stream ID to `StreamId::MAX`.
+    /// - Send two more requests through the pool and verify the first uses `StreamId::MAX` and
+    ///   the second uses stream 1 of a new connection.
+    /// - Verify the pool created two connections and keeps only the new one.
+    #[ntex::test]
+    async fn test_pool_replaces_exhausted_connection() {
+        use std::{cell::RefCell, rc::Rc};
+
+        let peers = Rc::new(RefCell::new(Vec::new()));
+        let p = peers.clone();
+        let pool = h2::client::Client::builder("localhost")
+            .connector(async move |_| {
+                let (cli, srv) = ntex::io::testing::IoTest::create();
+                cli.remote_buffer_cap(1024 * 1024);
+                srv.remote_buffer_cap(1024 * 1024);
+                srv.write([0, 0, 0, 4, 0, 0, 0, 0, 0]);
+                p.borrow_mut().push(srv);
+                Ok::<_, ntex_error::Error<ntex_net::connect::ConnectError>>(ntex::io::IoBoxed::from(
+                    Io::new(cli, SharedCfg::default()),
+                ))
+            })
+            .build(SharedCfg::default());
+
+        let send = async || {
+            pool.send(Method::GET, "/".into(), HeaderMap::default(), true)
+                .await
+                .unwrap()
+        };
+        let (snd1, _rcv1) = send().await;
+        snd1.stream()
+            .0
+            .con
+            .0
+            .next_stream_id
+            .set(frame::StreamId::MAX.into());
+
+        let (snd2, _rcv2) = send().await;
+        assert_eq!(snd2.stream().id(), frame::StreamId::MAX);
+        let (snd3, _rcv3) = send().await;
+        assert_eq!(snd3.stream().id(), frame::StreamId::CLIENT);
+        assert_eq!(pool.stat_total_connections(), 2);
+        assert_eq!(pool.stat_active_connections(), 1);
     }
 
     /// STATEMENT: Oversized request headers fail locally without consuming a stream ID.
