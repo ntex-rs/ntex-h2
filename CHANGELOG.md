@@ -1,5 +1,12 @@
 # Changes
 
+## [4.10.1] - 2026-12-24
+
+* Accept frames up to `ServiceConfig::set_max_frame_size()` from the start of the
+  connection. Before, a frame above 16 KiB received together with the `SETTINGS`
+  acknowledgment closed the connection with `FRAME_SIZE_ERROR`, although
+  RFC 9113 §6.5.3 allows it
+
 ## [4.10.0] - 2026-12-21
 
 * Send the final response `HEADERS` or empty `DATA` frame of the last stream

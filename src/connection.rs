@@ -140,6 +140,11 @@ impl Connection {
                 .unwrap();
         }
 
+        // not deferred until the settings are acknowledged: a larger frame can follow
+        // the acknowledgment in the same batch, decoded before either is handled
+        if let Some(max) = config.settings.max_frame_size() {
+            codec.set_recv_frame_size(max as usize);
+        }
         if let Some(max) = config.settings.max_header_list_size() {
             codec.set_recv_header_list_size(max as usize);
         }
@@ -1257,9 +1262,6 @@ impl RecvHalfConnection {
             }
             self.set_flags(ConnectionFlags::SETTINGS_PROCESSED);
             timer::settings_acked(self.0.timer_id.get());
-            if let Some(max) = self.0.local_config.settings.max_frame_size() {
-                self.0.codec.set_recv_frame_size(max as usize);
-            }
 
             // the local `SETTINGS_INITIAL_WINDOW_SIZE` applies once acknowledged
             let upd = self.0.local_config.window_sz - frame::DEFAULT_INITIAL_WINDOW_SIZE;
