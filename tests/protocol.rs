@@ -8,9 +8,12 @@ use ntex::util::{Bytes, BytesMut};
 use ntex_codec::Decoder;
 use ntex_h2::control::Reason as CtlReason;
 use ntex_h2::frame::{self, Frame, Reason, StreamId};
-use ntex_h2::{Codec, Control, ControlAck, Message, MessageKind, ServiceConfig, StreamRef, server};
+use ntex_h2::{
+    Codec, Control, ControlAck, Message, MessageKind, ServiceConfig, StreamEof, StreamRef, server,
+};
 
 const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const ACK: u8 = 0x1;
 const END_STREAM: u8 = 0x1;
 const END_HEADERS: u8 = 0x4;
 const PRIORITY: u8 = 0x20;
@@ -482,6 +485,45 @@ async fn peer_max_frame_size() {
     assert!(sizes.iter().all(|sz| *sz <= 32_768), "{sizes:?}");
 }
 
+/// STATEMENT: A server accepts a frame up to its `SETTINGS_MAX_FRAME_SIZE` received together
+/// with the settings acknowledgment (RFC 9113 §6.5.3), and rejects a larger one.
+///
+/// HOW:
+/// - Configure a 32,768-byte frame limit, send the preface and client `Settings`, and wait for
+///   the server settings.
+/// - Write the acknowledgment, request headers and a 32,768-byte `Data` frame at once, then
+///   assert the response headers and a ping acknowledgment arrive, without a `GoAway`.
+/// - Send a 32,769-byte `Data` frame and assert `GoAway` has `Reason::FRAME_SIZE_ERROR`, the
+///   control event contains `MaxFrameSize` and the server stops.
+#[ntex::test]
+async fn max_frame_size_with_settings_ack() {
+    let cfg = SharedCfg::new("SRV")
+        .add(ServiceConfig::new().set_max_frame_size(32_768))
+        .build();
+    let peer = connect(cfg, None);
+    peer.write(PREFACE);
+    peer.send(frame::Settings::default()).await;
+    match peer.io.recv(&peer.codec).await {
+        Ok(Some(Frame::Settings(frm))) => assert_eq!(frm.max_frame_size(), Some(32_768)),
+        frm => panic!("expected SETTINGS: {frm:?}"),
+    }
+
+    let mut buf = raw_frame(4, ACK, 0, &[]);
+    buf.extend(raw_frame(1, END_HEADERS, 1, &REQUEST));
+    buf.extend(raw_frame(0, END_STREAM, 1, &[b'x'; 32_768]));
+    peer.write(&buf);
+    match peer.recv().await {
+        Some(Frame::Headers(hdrs)) => assert_eq!(hdrs.stream_id(), 1),
+        frm => panic!("expected HEADERS: {frm:?}"),
+    }
+    peer.ping().await;
+
+    peer.write(&raw_frame(0, END_STREAM, 1, &[b'x'; 32_769]));
+    assert_eq!(peer.goaway().await.reason(), Reason::FRAME_SIZE_ERROR);
+    assert!(peer.event().await.contains("MaxFrameSize"));
+    peer.stopped().await;
+}
+
 /// STATEMENT: The control service can replace the `GoAway` reason for publish-service and
 /// protocol errors.
 ///
@@ -792,13 +834,54 @@ fn client_output(srv: &IoTest) -> Vec<Frame> {
 }
 
 fn simple_client() -> (ntex_h2::client::SimpleClient, IoTest) {
+    let (client, srv) = connect_client(SharedCfg::default());
+    srv.write(raw_frame(4, 0, 0, &[]));
+    (client, srv)
+}
+
+/// Starts a client like [`simple_client`], without sending the server settings.
+fn connect_client(cfg: SharedCfg) -> (ntex_h2::client::SimpleClient, IoTest) {
     let (cli, srv) = IoTest::create();
     cli.remote_buffer_cap(1024 * 1024);
     srv.remote_buffer_cap(1024 * 1024);
-    let client =
-        ntex_h2::client::SimpleClient::new(Io::new(cli, SharedCfg::default()), false, "localhost".into());
-    srv.write(raw_frame(4, 0, 0, &[]));
+    let client = ntex_h2::client::SimpleClient::new(Io::new(cli, cfg), false, "localhost".into());
     (client, srv)
+}
+
+/// STATEMENT: A client accepts a frame up to its `SETTINGS_MAX_FRAME_SIZE` received together
+/// with the settings acknowledgment (RFC 9113 §6.5.3).
+///
+/// HOW:
+/// - Configure a 32,768-byte frame limit and send a request.
+/// - Write the server settings, the acknowledgment, response headers and a 32,768-byte `Data`
+///   frame at once.
+/// - Assert the stream receives the headers, then the whole payload as its end.
+#[ntex::test]
+async fn client_max_frame_size_with_settings_ack() {
+    let cfg = SharedCfg::new("CLT")
+        .add(ServiceConfig::new().set_max_frame_size(32_768))
+        .build();
+    let (client, srv) = connect_client(cfg);
+    let (_snd, rcv) = client
+        .send(Method::GET, "/".into(), HeaderMap::new(), true)
+        .await
+        .unwrap();
+
+    let mut buf = raw_frame(4, 0, 0, &[]);
+    buf.extend(raw_frame(4, ACK, 0, &[]));
+    // `:status: 200`
+    buf.extend(raw_frame(1, END_HEADERS, 1, &[0x88]));
+    buf.extend(raw_frame(0, END_STREAM, 1, &[b'x'; 32_768]));
+    srv.write(buf);
+
+    let recv = || timeout(Millis(1_000), rcv.recv());
+    let msg = recv().await.expect("no message").unwrap();
+    assert!(matches!(msg.kind(), MessageKind::Headers { .. }), "{msg:?}");
+    let msg = recv().await.expect("no message").unwrap();
+    match msg.kind() {
+        MessageKind::Eof(StreamEof::Data(data, _)) => assert_eq!(data.len(), 32_768),
+        kind => panic!("expected end of stream data: {kind:?}"),
+    }
 }
 
 /// STATEMENT: A client rejects invalid headers for a server-initiated stream with a connection

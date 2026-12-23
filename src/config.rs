@@ -149,9 +149,9 @@ impl ServiceConfig {
     #[must_use]
     /// Sets the largest frame payload the local endpoint accepts, in octets.
     ///
-    /// The value is advertised with `SETTINGS_MAX_FRAME_SIZE` and applies to received frames
-    /// once the peer acknowledges it. The peer must split larger payloads into multiple
-    /// frames. Frames sent to the peer are limited by the peer's own setting.
+    /// The value is advertised with `SETTINGS_MAX_FRAME_SIZE`, and frames up to this size are
+    /// accepted from the start of the connection. The peer must split larger payloads into
+    /// multiple frames. Frames sent to the peer are limited by the peer's own setting.
     ///
     /// The value must be between 16,384 and 16,777,215. The default is 16,384.
     ///
