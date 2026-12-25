@@ -1,7 +1,7 @@
 use std::{convert::Infallible, error::Error, fmt, future::Future, future::poll_fn, pin::Pin};
 
 use ntex_dispatcher::Dispatcher as IoDispatcher;
-use ntex_io::IoBoxed;
+use ntex_io::{CloseReason, IoBoxed};
 use ntex_service::cfg::Cfg;
 use ntex_service::pipeline::{Pipeline, PipelineFactory};
 use ntex_service::{Ctx, IntoServiceFactory, RequestState, Service, ServiceFactory};
@@ -167,6 +167,7 @@ where
 
         poll_fn(|cx| {
             if con2.config().is_shutdown() {
+                con2.io().set_close_reason(CloseReason::Shutdown);
                 con2.disconnect_when_ready();
             }
             Pin::new(&mut fut).poll(cx)
@@ -272,6 +273,7 @@ pub async fn handle_one2<Err: 'static, PErr: 'static>(
 
     poll_fn(|cx| {
         if con2.config().is_shutdown() {
+            con2.io().set_close_reason(CloseReason::Shutdown);
             con2.disconnect_when_ready();
         }
         Pin::new(&mut fut).poll(cx)
