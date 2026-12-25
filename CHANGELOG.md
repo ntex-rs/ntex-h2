@@ -7,6 +7,10 @@
   acknowledgment closed the connection with `FRAME_SIZE_ERROR`, although
   RFC 9113 §6.5.3 allows it
 
+* Report why a connection was closed with `IoRef::set_close_reason()`: `Shutdown`
+  for a graceful shutdown, `Decoder` for a connection error, `Service` for a
+  failed service call. Before, all were counted as `PeerGone`
+
 ## [4.10.0] - 2026-12-21
 
 * Send the final response `HEADERS` or empty `DATA` frame of the last stream

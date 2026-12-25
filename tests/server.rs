@@ -1,7 +1,7 @@
 use std::{cell::Cell, io, rc::Rc};
 
 use ntex::http::{HeaderMap, Method, StatusCode};
-use ntex::io::{Io, IoBoxed, testing::IoTest};
+use ntex::io::{CloseReason, Io, IoBoxed, testing::IoTest};
 use ntex::service::{Ctx, Pipeline, Service, ServiceFactory, cfg::SharedCfg};
 use ntex::time::{Millis, Seconds};
 use ntex::util::{BytePages, BytesMut};
@@ -410,6 +410,102 @@ async fn server_run_disconnects_on_shutdown() {
         )),
         "{frames:?}"
     );
+}
+
+/// Serves one connection with `Server::run` or `handle_one2`, sends the preface, a request on
+/// stream 1 and then `frm`, and returns the close reason of the connection.
+async fn close_reason(
+    run: bool,
+    publish: impl AsyncFn(Message) -> Result<(), ()> + Clone + 'static,
+    frm: frame::Frame,
+) -> Option<CloseReason> {
+    let (io, peer) = IoTest::create();
+    io.remote_buffer_cap(1024 * 1024);
+    peer.remote_buffer_cap(1024 * 1024);
+    let io = Io::new(io, SharedCfg::default());
+    let io_ref = io.get_ref();
+
+    let codec = Codec::default();
+    let pseudo = frame::PseudoHeaders {
+        method: Some(Method::GET),
+        scheme: Some("http".into()),
+        authority: Some("localhost".into()),
+        path: Some("/".into()),
+        ..Default::default()
+    };
+    let mut buf = BytePages::default();
+    codec.encode(frame::Settings::default().into(), &mut buf).unwrap();
+    let hdrs = frame::Headers::new(1.into(), pseudo, HeaderMap::new(), true);
+    codec.encode(hdrs.into(), &mut buf).unwrap();
+    peer.write(PREFACE);
+    peer.write(buf.freeze());
+
+    let (tx, rx) = ntex::channel::oneshot::channel();
+    ntex::rt::spawn(async move {
+        if run {
+            let _ = Server::new(publish).run(io).await;
+        } else {
+            let _ = handle_one2::<(), _>(io.into(), Pipeline::new((), publish), None).await;
+        }
+        let _ = tx.send(());
+    });
+    ntex::time::sleep(Millis(100)).await;
+
+    let mut buf = BytePages::default();
+    codec.encode(frm, &mut buf).unwrap();
+    peer.write(buf.freeze());
+    ntex::time::timeout(Millis(1_000), rx)
+        .await
+        .expect("server did not stop")
+        .unwrap();
+    io_ref.close_reason()
+}
+
+/// STATEMENT: The server reports why it closed a connection, only a peer `GOAWAY` is counted
+/// as closed by the peer.
+///
+/// HOW:
+/// - Serve a request with `Server::run` and `handle_one2` while the peer keeps its side open,
+///   and check `IoRef::close_reason()` after the server returns.
+/// - Send a `GOAWAY` without open streams, overflow the connection send window, and fail the
+///   publish call; expect `PeerGone`, `Decoder` and `Service`.
+/// - Request `ServiceConfig::shutdown` from the publish call and wake the server with a `Ping`;
+///   expect `Shutdown`.
+#[ntex::test]
+async fn server_close_reasons() {
+    async fn respond(msg: Message) -> Result<(), ()> {
+        if let MessageKind::Headers { .. } = msg.kind {
+            msg.stream()
+                .send_response(StatusCode::OK, HeaderMap::new(), true)
+                .unwrap();
+        }
+        Ok(())
+    }
+
+    for run in [true, false] {
+        let frm = frame::GoAway::new(frame::Reason::NO_ERROR);
+        let reason = close_reason(run, respond, frm.into()).await;
+        assert_eq!(reason, Some(CloseReason::PeerGone));
+
+        let frm = frame::WindowUpdate::new(0.into(), 0x7fff_ffff);
+        let reason = close_reason(run, respond, frm.into()).await;
+        assert_eq!(reason, Some(CloseReason::Decoder));
+
+        let frm = frame::Ping::new([0; 8]);
+        let reason = close_reason(run, async |_| Err(()), frm.into()).await;
+        assert_eq!(reason, Some(CloseReason::Service));
+    }
+
+    // the shutdown flag is per thread and stays set, every test runs on its own thread
+    for run in [true, false] {
+        let shutdown = async |msg: Message| {
+            ServiceConfig::shutdown();
+            respond(msg).await
+        };
+        let frm = frame::Ping::new([0; 8]);
+        let reason = close_reason(run, shutdown, frm.into()).await;
+        assert_eq!(reason, Some(CloseReason::Shutdown));
+    }
 }
 
 /// STATEMENT: `handle_one` rejects an invalid connection preface before processing requests.

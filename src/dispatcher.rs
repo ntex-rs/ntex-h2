@@ -3,12 +3,13 @@ use std::{cell::Cell, future, future::Future, pin::Pin, rc::Rc};
 
 use ntex_dispatcher::{DispatchItem, Reason as DispReason};
 use ntex_error::Error;
+use ntex_io::CloseReason;
 use ntex_service::pipeline::Pipeline;
 use ntex_service::{Ctx, Service};
 use ntex_util::{HashMap, future::BoxFuture, future::Either, future::join, spawn};
 
 use crate::connection::{Connection, EitherError, RecvHalfConnection};
-use crate::control::{Control, ControlAck};
+use crate::control::{Control, ControlAck, Reason as DisconnectReason};
 use crate::error::{ConnectionError, OperationError, StreamError};
 use crate::frame::{Frame, GoAway, Ping, Reason, Reset, Settings, StreamId};
 use crate::message::Message;
@@ -181,6 +182,8 @@ impl<Err: 'static, PErr: 'static> Dispatcher<Err, PErr> {
 
     async fn go_away(&self, frm: GoAway) -> CallResult<Err> {
         log::trace!("{}: Processing GoAway: {:#?}", self.connection.tag(), frm);
+        // without open streams `recv_go_away()` closes the connection
+        self.inner.connection.io().set_close_reason(CloseReason::PeerGone);
         let reason = frm.reason();
         let streams = self
             .connection
@@ -478,6 +481,16 @@ where
     Err: 'static,
     PErr: 'static,
 {
+    match &pkt {
+        Control::Disconnect(DisconnectReason::ProtocolError(_)) => {
+            inner.connection.io().set_close_reason(CloseReason::Decoder);
+        }
+        Control::Disconnect(DisconnectReason::Error(_)) => {
+            inner.connection.io().set_close_reason(CloseReason::Service);
+        }
+        _ => (),
+    }
+
     let fut = if inner.can_disconnect()
         && let Some(ctl) = &inner.control
     {
