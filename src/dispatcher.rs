@@ -1,9 +1,9 @@
 use std::task::{Context, Poll, ready};
 use std::{cell::Cell, future, future::Future, pin::Pin, rc::Rc};
 
-use ntex_dispatcher::{DispatchItem, Reason as DispReason};
+use ntex_dispatcher::{DispatchItem, Dispatcher as IoDispatcher, Reason as DispReason};
 use ntex_error::Error;
-use ntex_io::CloseReason;
+use ntex_io::{CloseReason, IoBoxed};
 use ntex_service::pipeline::Pipeline;
 use ntex_service::{Ctx, Service};
 use ntex_util::{HashMap, future::BoxFuture, future::Either, future::join, spawn};
@@ -13,13 +13,29 @@ use crate::control::{Control, ControlAck, Reason as DisconnectReason};
 use crate::error::{ConnectionError, OperationError, StreamError};
 use crate::frame::{Frame, GoAway, Ping, Reason, Reset, Settings, StreamId};
 use crate::message::Message;
-use crate::{codec::Codec, stream::StreamRef};
+use crate::{codec::Codec, consts, stream::StreamRef};
 
 type CallResult<Err> = Result<Option<Frame>, Err>;
 type ReadyOrBoxed<'a, Err> = Either<future::Ready<CallResult<Err>>, BoxFuture<'a, CallResult<Err>>>;
 
 fn boxed<'a, T>(fut: impl Future<Output = T> + 'a) -> BoxFuture<'a, T> {
     Box::pin(fut)
+}
+
+/// Creates the I/O dispatcher of a connection, for both client and server.
+///
+/// It keeps reading during write backpressure (RFC 9113 §5.2.2). Otherwise two
+/// endpoints that send to each other can both stop reading, and neither output
+/// drains. Payload senders wait for the end of backpressure, so mostly headers
+/// and replies to received frames add output. The dispatcher stops reading once
+/// they add as much as the backpressure watermark.
+pub(crate) fn io_dispatcher<Err: 'static, PErr: 'static>(
+    io: IoBoxed,
+    codec: Codec,
+    disp: Dispatcher<Err, PErr>,
+) -> IoDispatcher<Codec, Err> {
+    let extra = io.cfg().write_backpressure().max(consts::MIN_BACKPRESSURE_OUTPUT);
+    IoDispatcher::new(io, codec, Pipeline::new((), disp)).read_during_backpressure(extra)
 }
 
 /// HTTP/2 connection dispatcher service, for both client and server.

@@ -1,5 +1,12 @@
 # Changes
 
+## [4.11.0] - unreleased
+
+* Keep reading frames during write backpressure (RFC 9113 §5.2.2). Before, a
+  connection stalled when both endpoints reached their write backpressure limit
+  at the same time. Reading stops once headers and replies add as much output as
+  `IoConfig::set_write_backpressure()`, at least 64 KiB
+
 ## [4.10.1] - 2026-12-24
 
 * Accept frames up to `ServiceConfig::set_max_frame_size()` from the start of the

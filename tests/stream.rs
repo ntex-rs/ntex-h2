@@ -1,9 +1,9 @@
 //! Stream state and validation over an in-memory transport.
-use std::{cell::RefCell, future::poll_fn, panic, pin::Pin, rc::Rc};
+use std::{cell::Cell, cell::RefCell, future::poll_fn, panic, pin::Pin, rc::Rc};
 
 use ntex::http::header::{self, HeaderValue};
 use ntex::http::{HeaderMap, Method, StatusCode};
-use ntex::io::{Io, testing::IoTest};
+use ntex::io::{Io, IoConfig, IoRef, testing::IoTest};
 use ntex::service::cfg::SharedCfg;
 use ntex::time::{Millis, sleep, timeout};
 use ntex::util::{BytePages, Bytes, BytesMut};
@@ -74,10 +74,17 @@ async fn client() -> (SimpleClient, RawServer) {
 
 /// Starts a client with `cfg` and a peer that has acknowledged its settings.
 async fn client_with_cfg(cfg: SharedCfg) -> (SimpleClient, RawServer) {
+    let (client, srv, _) = client_with_io(cfg).await;
+    (client, srv)
+}
+
+async fn client_with_io(cfg: SharedCfg) -> (SimpleClient, RawServer, IoRef) {
     let (cli, srv) = IoTest::create();
     cli.remote_buffer_cap(1024 * 1024);
     srv.remote_buffer_cap(1024 * 1024);
-    let client = SimpleClient::new(Io::new(cli, cfg), false, "localhost".into());
+    let io = Io::new(cli, cfg);
+    let ioref = io.get_ref();
+    let client = SimpleClient::new(io, false, "localhost".into());
     let srv = RawServer {
         io: srv,
         codec: Codec::default(),
@@ -90,7 +97,7 @@ async fn client_with_cfg(cfg: SharedCfg) -> (SimpleClient, RawServer) {
     let preface = srv.io.read_any();
     assert_eq!(&preface[..24], PREFACE);
     srv.buf.borrow_mut().extend_from_slice(&preface[24..]);
-    (client, srv)
+    (client, srv, ioref)
 }
 
 async fn request(client: &SimpleClient, method: Method, eof: bool) -> (SendStream, RecvStream) {
@@ -1370,4 +1377,129 @@ async fn rejected_data_skips_stream_window_update() {
         "{frames:?}"
     );
     assert!(!client.is_closed());
+}
+
+/// STATEMENT: Two endpoints that send more than their buffers hold at the same time both finish
+/// (RFC 9113 §5.2.2).
+///
+/// HOW:
+/// - Connect a client and a server with 4 KiB read and write backpressure marks over a transport
+///   that holds 4 KiB in each direction.
+/// - Send a 256 KiB request body and a 256 KiB response body at once.
+/// - Assert both bodies arrive completely within five seconds.
+#[ntex::test]
+async fn both_endpoints_send_during_write_backpressure() {
+    const SIZE: usize = 256 * 1024;
+
+    fn size(kind: &MessageKind) -> usize {
+        match kind {
+            MessageKind::Data(data, _) | MessageKind::Eof(StreamEof::Data(data, _)) => data.len(),
+            _ => 0,
+        }
+    }
+
+    let (cli, srv) = IoTest::create();
+    // like a socket, accept more output once the peer has read its input
+    let ends = [cli.clone(), srv.clone()];
+    ntex::rt::spawn(async move {
+        loop {
+            for io in &ends {
+                if io.local_buffer(|buf| buf.is_empty()) {
+                    io.remote_buffer_cap(4096);
+                }
+            }
+            sleep(Millis(1)).await;
+        }
+    });
+    let cfg = || {
+        SharedCfg::new("TEST").add(
+            IoConfig::new()
+                .set_read_backpressure(4096)
+                .set_write_backpressure(4096),
+        )
+    };
+
+    let uploaded = Rc::new(Cell::new(0));
+    let uploaded2 = uploaded.clone();
+    let io = Io::new(srv, cfg());
+    ntex::rt::spawn(async move {
+        let _ = server::Server::new(async move |msg: Message| {
+            uploaded2.set(uploaded2.get() + size(&msg.kind));
+            if matches!(msg.kind, MessageKind::Headers { .. }) {
+                let stream = msg.stream();
+                stream
+                    .send_response(StatusCode::OK, HeaderMap::new(), false)
+                    .unwrap();
+                stream.send_payload(vec![b's'; SIZE], true).await.unwrap();
+            }
+            Ok::<_, ()>(())
+        })
+        .run(io)
+        .await;
+    });
+
+    let client = SimpleClient::new(Io::new(cli, cfg()), false, "localhost".into());
+    let (snd, rcv) = request(&client, Method::POST, false).await;
+    let upload = ntex::rt::spawn(async move { snd.send_payload(vec![b'c'; SIZE], true).await });
+
+    let downloaded = Cell::new(0);
+    let done = timeout(Millis(5_000), async {
+        while downloaded.get() < SIZE {
+            let msg = rcv.recv().await.expect("stream is closed");
+            downloaded.set(downloaded.get() + size(&msg.kind));
+        }
+        upload.await.unwrap().unwrap();
+        while uploaded.get() < SIZE {
+            sleep(Millis(10)).await;
+        }
+    });
+    assert!(
+        done.await.is_ok(),
+        "stalled, downloaded {}, uploaded {}",
+        downloaded.get(),
+        uploaded.get()
+    );
+    assert_eq!((downloaded.get(), uploaded.get()), (SIZE, SIZE));
+}
+
+/// STATEMENT: Replies to a peer that sends frames but does not read are bounded, and the
+/// remaining frames are answered once it reads.
+///
+/// HOW:
+/// - Connect a client with a 4 KiB write backpressure mark to a peer that does not read.
+/// - Send 20000 `PING` frames, 340 KB, and assert the outstanding output stops just above the
+///   mark plus 64 KiB.
+/// - Let the peer read and assert every `PING` is acknowledged.
+#[ntex::test]
+async fn replies_are_bounded_during_write_backpressure() {
+    const PINGS: usize = 20_000;
+
+    let cfg = SharedCfg::new("CLI").add(IoConfig::new().set_write_backpressure(4096));
+    let (_client, srv, io) = client_with_io(cfg.build()).await;
+
+    srv.io.remote_buffer_cap(0);
+    let mut buf = BytePages::default();
+    for _ in 0..PINGS {
+        let ping = frame::Ping::new([1; 8]);
+        srv.codec.encode(ping.into(), &mut buf).unwrap();
+    }
+    srv.io.write(buf.freeze());
+    sleep(Millis(200)).await;
+    let limit = 4096 + 64 * 1024;
+    let outstanding = io.write_outstanding();
+    assert!((limit..limit + 1024).contains(&outstanding), "{outstanding}");
+
+    srv.io.remote_buffer_cap(1024 * 1024);
+    let mut acks = 0;
+    for _ in 0..40 {
+        let frames = srv.frames().await;
+        acks += frames
+            .iter()
+            .filter(|frm| matches!(frm, Frame::Ping(ping) if ping.is_ack()))
+            .count();
+        if acks == PINGS {
+            break;
+        }
+    }
+    assert_eq!(acks, PINGS);
 }

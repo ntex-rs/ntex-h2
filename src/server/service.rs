@@ -1,6 +1,5 @@
 use std::{convert::Infallible, error::Error, fmt, future::Future, future::poll_fn, pin::Pin};
 
-use ntex_dispatcher::Dispatcher as IoDispatcher;
 use ntex_io::{CloseReason, IoBoxed};
 use ntex_service::cfg::Cfg;
 use ntex_service::pipeline::{Pipeline, PipelineFactory};
@@ -9,7 +8,7 @@ use ntex_util::{channel::pool, time::timeout_checked};
 
 use crate::control::{Control, ControlAck};
 use crate::{codec::Codec, config::ServiceConfig, connection::Connection, consts};
-use crate::{dispatcher::Dispatcher, frame, message::Message};
+use crate::{dispatcher, dispatcher::Dispatcher, frame, message::Message};
 
 use super::ServerError;
 
@@ -159,11 +158,7 @@ where
         let _guard = DisconnectGuard(&con2);
 
         // start protocol dispatcher
-        let mut fut = IoDispatcher::new(
-            io,
-            codec,
-            Pipeline::new((), Dispatcher::new(con, pub_svc, ctl_svc)),
-        );
+        let mut fut = dispatcher::io_dispatcher(io, codec, Dispatcher::new(con, pub_svc, ctl_svc));
 
         poll_fn(|cx| {
             if con2.config().is_shutdown() {
@@ -265,11 +260,7 @@ pub async fn handle_one2<Err: 'static, PErr: 'static>(
     let _guard = DisconnectGuard(&con2);
 
     // start protocol dispatcher
-    let mut fut = IoDispatcher::new(
-        io,
-        codec,
-        Pipeline::new((), Dispatcher::new(con, pub_svc, ctl_svc)),
-    );
+    let mut fut = dispatcher::io_dispatcher(io, codec, Dispatcher::new(con, pub_svc, ctl_svc));
 
     poll_fn(|cx| {
         if con2.config().is_shutdown() {

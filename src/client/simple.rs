@@ -2,7 +2,6 @@ use std::{convert::Infallible, fmt, future::Future, pin::Pin, rc::Rc};
 use std::{task::Context, task::Poll, time::SystemTime};
 
 use ntex_bytes::{BufMut, ByteString, BytesMut};
-use ntex_dispatcher::Dispatcher as IoDispatcher;
 use ntex_error::Error;
 use ntex_http::{HeaderMap, Method};
 use ntex_io::{IoBoxed, IoRef, Waiter};
@@ -10,7 +9,7 @@ use ntex_service::{Pipeline, cfg::Cfg};
 use ntex_util::{channel::pool, time::Millis, time::Sleep, time::system_time};
 
 use crate::{OperationError, ServiceConfig, codec::Codec, stream::Stream};
-use crate::{connection::Connection, dispatcher::Dispatcher};
+use crate::{connection::Connection, dispatcher, dispatcher::Dispatcher};
 
 use super::stream::{HandleService, InflightStorage, RecvStream, SendStream};
 
@@ -69,16 +68,13 @@ impl SimpleClient {
         let con = Connection::new(false, io.get_ref(), codec, cfg, false, skip_unknown_streams, pool);
         con.set_secure(secure);
 
-        let disp = Pipeline::new(
-            (),
-            Dispatcher::<Infallible, _>::new(
-                con.clone(),
-                Pipeline::new((), HandleService::new(storage.clone())),
-                None,
-            ),
+        let disp = Dispatcher::<Infallible, _>::new(
+            con.clone(),
+            Pipeline::new((), HandleService::new(storage.clone())),
+            None,
         );
 
-        let fut = IoDispatcher::new(io, con.codec().clone(), disp);
+        let fut = dispatcher::io_dispatcher(io, con.codec().clone(), disp);
         let con2 = con.clone();
         ntex_util::spawn(async move {
             let _ = fut.await;
