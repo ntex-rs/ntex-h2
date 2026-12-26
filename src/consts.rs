@@ -20,6 +20,9 @@ pub(crate) const DEFAULT_CONNECTION_WINDOW_SIZE: i32 = 4_194_304;
 pub(crate) const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: u32 = 48 * 1024;
 pub(crate) const DEFAULT_MAX_COUNTINUATIONS: usize = 5;
 pub(crate) const DEFAULT_CAPACITY_TIMEOUT: Seconds = Seconds(5);
+// output that frames received during write backpressure can always add, however
+// small the backpressure watermark is
+pub(crate) const MIN_BACKPRESSURE_OUTPUT: usize = 64 * 1024;
 
 pub(crate) const PREFACE_LEN: usize = 24;
 pub(crate) const PREFACE: Bytes = Bytes::from_static(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
