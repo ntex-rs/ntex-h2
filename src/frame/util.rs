@@ -6,13 +6,13 @@ use super::FrameError;
 /// Strips the pad length field and the padding from the payload of a padded frame.
 ///
 /// Returns the padding length. The padding content is not checked. Fails with
-/// [`FrameError::TooMuchPadding`] if the payload is empty or the padding is not shorter than
-/// the payload (RFC 9113 §6.1).
+/// [`FrameError::BadFrameSize`] if the payload is empty (RFC 9113 §4.2) and with
+/// [`FrameError::TooMuchPadding`] if the padding is not shorter than the payload (§6.1).
 pub(super) fn strip_padding(payload: &mut Bytes) -> Result<u8, FrameError> {
     let payload_len = payload.len();
     if payload_len == 0 {
         // No pad length field
-        return Err(FrameError::TooMuchPadding);
+        return Err(FrameError::BadFrameSize);
     }
 
     let pad_len = payload[0] as usize;

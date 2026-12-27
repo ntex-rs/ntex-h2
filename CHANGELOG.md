@@ -46,6 +46,10 @@
   application keeps up with the peer. Before, a stream received at most 64 KiB per
   round trip. A size set with `ServiceConfig::set_initial_window_size()` stays fixed
 
+* Close the connection with `FRAME_SIZE_ERROR` if a `DATA` or `HEADERS` frame is too
+  short for its pad length or priority fields (RFC 9113 §4.2). Before, the code was
+  `PROTOCOL_ERROR`
+
 ## [4.10.1] - 2026-12-24
 
 * Accept frames up to `ServiceConfig::set_max_frame_size()` from the start of the

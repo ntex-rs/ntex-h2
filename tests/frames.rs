@@ -83,7 +83,7 @@ fn malformed_frames_are_connection_errors() {
         // PRIORITY
         (raw_frame(2, 0, 0, &[0, 0, 0, 3, 16]), FrameError::InvalidStreamId),
         // DATA, padded
-        (raw_frame(0, 0x8, 1, &[]), FrameError::TooMuchPadding),
+        (raw_frame(0, 0x8, 1, &[]), FrameError::BadFrameSize),
         (raw_frame(0, 0x8, 1, &[3, 0, 0]), FrameError::TooMuchPadding),
         // CONTINUATION without HEADERS
         (
@@ -97,13 +97,15 @@ fn malformed_frames_are_connection_errors() {
         ),
         // HEADERS, framing
         (raw_frame(1, END_HEADERS, 0, &[0x82]), FrameError::InvalidStreamId),
+        (raw_frame(1, END_HEADERS | 0x8, 1, &[]), FrameError::BadFrameSize),
         (
-            raw_frame(1, END_HEADERS | 0x8, 1, &[]),
-            FrameError::MalformedMessage,
+            raw_frame(1, END_HEADERS | 0x20, 1, &[0; 4]),
+            FrameError::BadFrameSize,
         ),
+        // the pad length field does not count as a priority field
         (
-            raw_frame(1, END_HEADERS | 0x20, 1, &[0, 0, 0]),
-            FrameError::MalformedMessage,
+            raw_frame(1, END_HEADERS | 0x28, 1, &[0; 5]),
+            FrameError::BadFrameSize,
         ),
         (
             raw_frame(1, END_HEADERS | 0x8, 1, &[5, 0x82]),

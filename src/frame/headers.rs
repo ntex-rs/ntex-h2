@@ -152,7 +152,7 @@ impl Headers {
     /// block fragment for [`load_hpack`](Self::load_hpack).
     ///
     /// Fails with [`FrameError::InvalidStreamId`] on stream 0,
-    /// [`FrameError::MalformedMessage`] if the payload is too short for its pad length or
+    /// [`FrameError::BadFrameSize`] if the payload is too short for its pad length or
     /// priority fields, [`FrameError::TooMuchPadding`] if the padding does not fit, and
     /// [`FrameError::InvalidDependencyId`] if the stream depends on itself.
     pub fn load(head: Head, src: &mut Bytes) -> Result<Self, FrameError> {
@@ -177,7 +177,7 @@ impl Headers {
 
         let pad = if flags.is_padded() {
             if src.is_empty() {
-                return Err(FrameError::MalformedMessage);
+                return Err(FrameError::BadFrameSize);
             }
             let pad = src[0] as usize;
             src.advance_to(1);
@@ -188,7 +188,7 @@ impl Headers {
 
         if flags.is_priority() {
             if src.len() < 5 {
-                return Err(FrameError::MalformedMessage);
+                return Err(FrameError::BadFrameSize);
             }
             let stream_dep = StreamDependency::load(&src[..5])?;
 
