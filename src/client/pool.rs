@@ -18,6 +18,8 @@ use super::{ClientError, simple::SimpleClient};
 
 type Fut = BoxFuture<'static, Result<IoBoxed, Error<ConnectError>>>;
 type Connector = Box<dyn Fn() -> Fut>;
+/// Capacity notification, or the error of a failed connection attempt.
+type Notify = Result<(), Error<ClientError>>;
 
 #[derive(Clone)]
 /// Pool of HTTP/2 client connections.
@@ -36,13 +38,13 @@ struct Inner {
 
 #[derive(Default)]
 struct Waiters {
-    queue: VecDeque<pool::Sender<()>>,
+    queue: VecDeque<pool::Sender<Notify>>,
     /// Waiters cancelled since the queue was last pruned.
     cancelled: usize,
 }
 
 struct Waiter<'a> {
-    rx: Option<pool::Receiver<()>>,
+    rx: Option<pool::Receiver<Notify>>,
     waiters: &'a RefCell<Waiters>,
 }
 
@@ -62,8 +64,9 @@ impl Drop for Waiter<'_> {
                     waiters.cancelled = 0;
                 }
             }
-            Poll::Ready(Ok(())) => notify(&mut self.waiters.borrow_mut()),
-            Poll::Ready(Err(_)) => (),
+            Poll::Ready(Ok(Ok(()))) => notify(&mut self.waiters.borrow_mut()),
+            // a failed attempt is sent to all waiters
+            Poll::Ready(Ok(Err(_)) | Err(_)) => (),
         }
     }
 }
@@ -73,7 +76,7 @@ fn notify(waiters: &mut Waiters) {
     #[cfg(feature = "trace")]
     log::debug!("Notify waiter, total {:?}", waiters.queue.len());
     while let Some(waiter) = waiters.queue.pop_front() {
-        if waiter.send(()).is_ok() {
+        if waiter.send(Ok(())).is_ok() {
             break;
         }
     }
@@ -116,15 +119,21 @@ impl Client {
 
     /// Returns a connection that can open a stream.
     ///
-    /// While the pool has fewer than [`minconn`](ClientBuilder::minconn) connections, opens
-    /// new connections one after another until it has them. Then returns the first ready
-    /// connection that uses at most half of its stream limit, or else a random ready
-    /// connection. If no connection is ready, opens a new one within the
+    /// Returns the first ready connection that uses at most half of its stream limit, or
+    /// else a random ready connection. If no connection is ready, opens a new one within the
     /// [`connection_limit`](ClientBuilder::connection_limit), or waits for capacity. Only
     /// one connection is opened at a time; other callers wait for it.
     ///
-    /// Fails if the connection attempt made by this call fails, with
-    /// [`ClientError::Connect`] or [`ClientError::HandshakeTimeout`].
+    /// If a connection is ready but the pool has fewer than
+    /// [`minconn`](ClientBuilder::minconn) connections, also starts opening another one in
+    /// the background. The call does not wait for it, and does not fail if it cannot be
+    /// opened.
+    ///
+    /// If a connection attempt fails, the call that made it and all calls waiting for it fail
+    /// with [`ClientError::Connect`] or [`ClientError::HandshakeTimeout`], unless a connection
+    /// is ready by then. If a connection is at its stream limit, only the call that made the
+    /// attempt fails. The others keep waiting for a stream, and one of them makes the next
+    /// attempt.
     ///
     /// The pool sets [`SimpleClient::on_capacity`] on its connections. Replacing the
     /// callback stops waking the pool's waiters.
@@ -133,11 +142,17 @@ impl Client {
     /// capacity notification to another waiter. An in-progress connection
     /// attempt continues independently.
     pub async fn client(&self) -> Result<SimpleClient, Error<ClientError>> {
+        let cfg = &self.inner.config;
         let mut woken = false;
+        let mut failed = None;
         loop {
             let (client, num) = self.get_client();
 
             if let Some(client) = client {
+                if num < cfg.minconn && cfg.can_connect(num) {
+                    // the attempt does not need its receiver
+                    drop(self.open_connection());
+                }
                 // one notification can free capacity for several waiters, pass
                 // it on while capacity is left after this caller's stream
                 if woken && self.has_capacity(Some(&client)) {
@@ -145,7 +160,14 @@ impl Client {
                 }
                 return Ok(client);
             }
-            woken |= self.connect(num).await?;
+            if let Some(err) = failed {
+                return Err(err);
+            }
+            match self.connect(num).await {
+                Ok(waited) => woken |= waited,
+                // a stream could be released during the attempt, check once more
+                Err(err) => failed = Some(err),
+            }
         }
     }
 
@@ -154,9 +176,9 @@ impl Client {
         let cfg = &self.inner.config;
 
         if cfg.can_connect(num) {
-            cfg.connecting.set(true);
-
-            self.create_connection().await?;
+            self.open_connection()
+                .await
+                .map_err(|e| Error::new(e, self.inner.cfg.service()))??;
             Ok(false)
         } else {
             #[cfg(feature = "trace")]
@@ -168,13 +190,13 @@ impl Client {
 
             self.wait_for_capacity()
                 .await
-                .map_err(|e| Error::new(e, self.inner.cfg.service()))?;
+                .map_err(|e| Error::new(e, self.inner.cfg.service()))??;
             Ok(true)
         }
     }
 
-    async fn wait_for_capacity(&self) -> Result<(), Canceled> {
-        let (tx, rx) = self.inner.config.pool.channel();
+    async fn wait_for_capacity(&self) -> Result<Notify, Canceled> {
+        let (tx, rx) = self.inner.config.waiters_pool.channel();
         self.waiters.borrow_mut().queue.push_back(tx);
         let waiter = Waiter {
             rx: Some(rx),
@@ -208,9 +230,6 @@ impl Client {
         });
 
         let num = connections.len();
-        if cfg.minconn > 0 && num < cfg.minconn {
-            return (None, num);
-        }
 
         // prefer the first connection that uses at most half of its stream limit,
         // otherwise pick a random ready one
@@ -236,7 +255,9 @@ impl Client {
         (client, num)
     }
 
-    async fn create_connection(&self) -> Result<(), Error<ClientError>> {
+    /// Starts a connection attempt, which continues if the receiver is dropped.
+    fn open_connection(&self) -> oneshot::Receiver<Result<(), Error<ClientError>>> {
+        self.inner.config.connecting.set(true);
         let (tx, rx) = oneshot::channel();
 
         let cfg = self.inner.cfg.get();
@@ -272,11 +293,20 @@ impl Client {
                 Err(()) => Err(Error::from(ClientError::HandshakeTimeout)),
             };
             inner.config.connecting.set(false);
+
+            // a full connection can still release a stream, its waiters do not depend
+            // on this attempt
+            let result = if inner.config.has_full_connection() {
+                Ok(())
+            } else {
+                res.clone()
+            };
             for waiter in waiters.borrow_mut().queue.drain(..) {
-                let _ = waiter.send(());
+                let _ = waiter.send(result.clone());
             }
 
-            if res.is_err() {
+            if let Err(err) = &res {
+                log::trace!("{}: Cannot open http/2 connection: {err:?}", inner.cfg.tag());
                 inner
                     .config
                     .connect_errors
@@ -285,7 +315,7 @@ impl Client {
             let _ = tx.send(res);
         });
 
-        rx.await.map_err(|e| Error::new(e, self.inner.cfg.service()))?
+        rx
     }
 
     #[inline]
@@ -306,10 +336,7 @@ impl Client {
         let now = system_time();
         let connections = cfg.connections.borrow();
         let mut num = 0;
-        for client in connections
-            .iter()
-            .filter(|c| !c.is_closed() && !c.is_disconnecting() && !cfg.is_expired(c, now))
-        {
+        for client in connections.iter().filter(|c| cfg.is_usable(c, now)) {
             let ready = client.is_ready()
                 && (taken.is_none_or(|t| t.id() != client.id())
                     || client
@@ -393,12 +420,27 @@ struct InnerConfig {
     total_connections: Cell<usize>,
     connect_errors: Cell<usize>,
     pool: pool::Pool<()>,
+    waiters_pool: pool::Pool<Notify>,
 }
 
 impl InnerConfig {
     /// Returns whether a new connection can be opened while the pool has `num` connections.
     fn can_connect(&self, num: usize) -> bool {
         !self.connecting.get() && (num < self.maxconn || (self.minconn > 0 && num < self.minconn))
+    }
+
+    /// Returns whether the connection accepts requests, now or once a stream is released.
+    fn is_usable(&self, client: &SimpleClient, now: SystemTime) -> bool {
+        !client.is_closed() && !client.is_disconnecting() && !self.is_expired(client, now)
+    }
+
+    /// Returns whether a usable connection is at its stream limit.
+    fn has_full_connection(&self) -> bool {
+        let now = system_time();
+        self.connections
+            .borrow()
+            .iter()
+            .any(|c| self.is_usable(c, now) && !c.is_ready())
     }
 
     /// Returns whether the connection is older than the configured lifetime.
@@ -441,6 +483,7 @@ where
                 total_connections: Cell::new(0),
                 connect_errors: Cell::new(0),
                 pool: pool::new(),
+                waiters_pool: pool::new(),
             },
             _t: PhantomData,
         }
@@ -506,8 +549,8 @@ where
     /// Sets the timeout for opening a connection.
     ///
     /// Covers the transport connector, including a TLS handshake it performs. On expiry the
-    /// request that opened the connection fails with [`ClientError::HandshakeTimeout`]. The
-    /// pool does not use
+    /// attempt fails with [`ClientError::HandshakeTimeout`]; see [`Client::client`] for the
+    /// requests that fail with it. The pool does not use
     /// [`ServiceConfig::set_handshake_timeout`](crate::ServiceConfig::set_handshake_timeout).
     ///
     /// A zero duration disables the timeout. The default is 1 second.
@@ -531,10 +574,10 @@ where
     #[must_use]
     /// Sets the number of connections the pool keeps for requests.
     ///
-    /// While the pool has fewer connections, requests open new connections, one at a time,
-    /// until the pool has `num` of them. Connections are opened only for requests, not in
-    /// advance. A larger value than
-    /// [`connection_limit`](Self::connection_limit) raises the limit to it.
+    /// While the pool has fewer connections, each request can open one more, one at a time.
+    /// A request that finds a ready connection uses it and opens the other one in the
+    /// background. Connections are opened only for requests, not in advance. A larger value
+    /// than [`connection_limit`](Self::connection_limit) raises the limit to it.
     ///
     /// The default is one connection.
     pub fn minconn(mut self, num: usize) -> Self {

@@ -55,6 +55,16 @@ fn settings(max_streams: Option<u32>) -> frame::Settings {
     settings
 }
 
+async fn wait_for_connections(pool: &Client, num: usize) {
+    timeout(Millis(1_000), async {
+        while pool.stat_active_connections() != num {
+            sleep(Millis(1)).await;
+        }
+    })
+    .await
+    .expect("connections were not opened");
+}
+
 async fn wait_for_stream_limit(client: &SimpleClient, limit: u32) {
     timeout(Millis(1_000), async {
         while client.max_streams() != Some(limit) {
@@ -204,6 +214,7 @@ async fn zero_capacity_connection_is_skipped() {
         .build(SharedCfg::default());
 
     let client1 = pool.client().await.unwrap();
+    wait_for_connections(&pool, 2).await;
     let client2 = pool.stat_connections(|cons| cons[1].clone());
     peers.borrow()[0].write(encode(settings(Some(0))));
     wait_for_stream_limit(&client1, 0).await;
@@ -760,6 +771,201 @@ async fn waiter_shares_connection_being_opened() {
     assert_eq!(first.unwrap().id(), second.unwrap().id());
     assert_eq!(peers.borrow().len(), 1);
     assert_eq!(pool.stat_total_connections(), 1);
+}
+
+/// STATEMENT: A failed connection attempt fails every request that waits for it, and the next
+/// request makes a new attempt.
+///
+/// HOW:
+/// - Use a connector that never completes its first attempt, with a 50ms connection timeout,
+///   and start ten acquisitions and one readiness waiter.
+/// - Assert all acquisitions fail with `ClientError::HandshakeTimeout` after one attempt and
+///   one connection error, and the readiness waiter completes.
+/// - Acquire again and assert the second attempt succeeds.
+#[ntex::test]
+async fn failed_attempt_fails_all_waiters() {
+    let peers = Peers::default();
+    let attempts = Rc::new(Cell::new(0));
+    let (p, s, a) = (peers.clone(), settings(None), attempts.clone());
+    let pool = Client::builder("localhost")
+        .connect_timeout(Millis(50))
+        .connector(async move |_| {
+            a.set(a.get() + 1);
+            if a.get() == 1 {
+                std::future::pending::<()>().await;
+            }
+            connect(&p, &s)
+        })
+        .build(SharedCfg::default());
+
+    let requests = ntex::util::join_all((0..10).map(|_| pool.client()));
+    let (results, ()) = timeout(Millis(1_000), ntex::util::join(requests, pool.ready()))
+        .await
+        .expect("waiters stalled");
+    for res in results {
+        let err = res.unwrap_err();
+        assert!(matches!(*err, ClientError::HandshakeTimeout), "{err:?}");
+    }
+    assert_eq!(attempts.get(), 1);
+    assert_eq!(pool.stat_connect_errors(), 1);
+
+    pool.client().await.unwrap();
+    assert_eq!(attempts.get(), 2);
+}
+
+/// STATEMENT: While a connection is at its stream limit, a failed attempt fails only the request
+/// that made it, and a waiting request can still get a released stream.
+///
+/// HOW:
+/// - Reserve the only stream of the first connection. The connector fails the second attempt
+///   after 50ms and never completes the third.
+/// - Start three acquisitions and assert the first one fails with `ClientError::Connect`, and
+///   a third attempt is made.
+/// - Release the stream and assert the last acquisition gets the first connection, without a
+///   fourth attempt.
+#[ntex::test]
+async fn failed_attempt_keeps_waiters_of_full_connection() {
+    let peers = Peers::default();
+    let attempts = Rc::new(Cell::new(0));
+    let (p, s, a) = (peers.clone(), settings(Some(1)), attempts.clone());
+    let pool = Client::builder("localhost")
+        .connect_timeout(Millis::ZERO)
+        .connector(async move |_| {
+            a.set(a.get() + 1);
+            match a.get() {
+                1 => connect(&p, &s),
+                2 => {
+                    sleep(Millis(50)).await;
+                    Err(ConnectError::NoRecords.into())
+                }
+                _ => std::future::pending().await,
+            }
+        })
+        .build(SharedCfg::default());
+
+    let client = pool.client().await.unwrap();
+    wait_for_stream_limit(&client, 1).await;
+    let stream = client.reserve().unwrap();
+
+    let [first, _second, third] = [(); 3].map(|()| {
+        let pool = pool.clone();
+        ntex::rt::spawn(async move { pool.client().await })
+    });
+    let err = timeout(Millis(1_000), first)
+        .await
+        .expect("attempt stalled")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(*err, ClientError::Connect(ConnectError::NoRecords)),
+        "{err:?}"
+    );
+    sleep(Millis(20)).await;
+    assert_eq!(attempts.get(), 3);
+
+    drop(stream);
+    let selected = timeout(Millis(1_000), third)
+        .await
+        .expect("released stream was not used")
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.id(), client.id());
+    assert_eq!(attempts.get(), 3);
+}
+
+/// STATEMENT: Requests of a failed connection attempt use a connection that became ready during
+/// the attempt.
+///
+/// HOW:
+/// - Reserve the only stream of the first connection. The connector fails later attempts after
+///   50ms.
+/// - Start three acquisitions, then release the stream while the attempt is in progress.
+/// - Assert all of them return the first connection and the attempt failed.
+#[ntex::test]
+async fn failed_attempt_uses_ready_connection() {
+    let peers = Peers::default();
+    let (p, s) = (peers.clone(), settings(Some(1)));
+    let pool = Client::builder("localhost")
+        .connector(async move |_| {
+            if p.borrow().is_empty() {
+                return connect(&p, &s);
+            }
+            sleep(Millis(50)).await;
+            Err(ConnectError::NoRecords.into())
+        })
+        .build(SharedCfg::default());
+
+    let client = pool.client().await.unwrap();
+    wait_for_stream_limit(&client, 1).await;
+    let stream = client.reserve().unwrap();
+
+    let requests = ntex::util::join_all((0..3).map(|_| pool.client()));
+    let release = async {
+        sleep(Millis(10)).await;
+        assert_eq!(pool.stat_connect_errors(), 0);
+        drop(stream);
+    };
+    let (results, ()) = timeout(Millis(1_000), ntex::util::join(requests, release))
+        .await
+        .expect("acquisition stalled");
+    for res in results {
+        assert_eq!(res.unwrap().id(), client.id());
+    }
+    assert_eq!(pool.stat_connect_errors(), 1);
+}
+
+/// STATEMENT: Below `minconn`, requests use a ready connection at once, and each opens at most
+/// one missing connection in the background.
+///
+/// HOW:
+/// - Use `minconn(2)` and a connector that never completes its second attempt, with a 100ms
+///   connection timeout.
+/// - Acquire ten times and assert all acquisitions return the first connection while the second
+///   attempt is still in progress.
+/// - After that attempt times out, acquire again and assert the first connection is returned and
+///   a third attempt opens the second connection.
+/// - Acquire once more and assert no further attempt is made.
+#[ntex::test]
+async fn missing_connection_is_opened_in_background() {
+    let peers = Peers::default();
+    let attempts = Rc::new(Cell::new(0));
+    let (p, s, a) = (peers.clone(), settings(None), attempts.clone());
+    let pool = Client::builder("localhost")
+        .minconn(2)
+        .connect_timeout(Millis(100))
+        .connector(async move |_| {
+            a.set(a.get() + 1);
+            if a.get() == 2 {
+                std::future::pending::<()>().await;
+            }
+            connect(&p, &s)
+        })
+        .build(SharedCfg::default());
+
+    let client = pool.client().await.unwrap();
+    for _ in 0..10 {
+        assert_eq!(pool.client().await.unwrap().id(), client.id());
+    }
+    sleep(Millis(10)).await;
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(pool.stat_connect_errors(), 0);
+
+    timeout(Millis(1_000), async {
+        while pool.stat_connect_errors() == 0 {
+            sleep(Millis(5)).await;
+        }
+    })
+    .await
+    .expect("attempt did not time out");
+    assert_eq!(attempts.get(), 2);
+
+    assert_eq!(pool.client().await.unwrap().id(), client.id());
+    wait_for_connections(&pool, 2).await;
+    assert_eq!(attempts.get(), 3);
+
+    pool.client().await.unwrap();
+    sleep(Millis(10)).await;
+    assert_eq!(attempts.get(), 3);
 }
 
 /// Fails host `unresolved`, never completes other hosts and counts `shutdown` calls.

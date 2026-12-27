@@ -27,6 +27,13 @@
 * Repeat the keep-alive `PING` while frames are not read, so a closed connection is
   noticed
 
+* Fail all requests that wait for a pool connection when it cannot be opened. Before,
+  they failed one after another, each after its own `ClientBuilder::connect_timeout()`
+
+* Use a ready connection while the pool has fewer than `ClientBuilder::minconn()`
+  connections, and open the missing ones in the background. Before, requests failed if
+  another connection could not be opened
+
 ## [4.10.1] - 2026-12-24
 
 * Accept frames up to `ServiceConfig::set_max_frame_size()` from the start of the
