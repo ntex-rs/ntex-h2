@@ -25,13 +25,13 @@ features = []
 [dependencies]
 ntex-bytes = "1.18"
 ntex-codec = "2.0"
-ntex-dispatcher = "4.5"
+ntex-dispatcher = "4.7"
 ntex-error = "3.1"
 ntex-http = "2.2"
-ntex-io = "4.8"
-ntex-net = "4.14"
+ntex-io = "4.11"
+ntex-net = "4.15"
 ntex-service = "5.9"
-ntex-util = "4.11"
+ntex-util = "4.12"
 
 bitflags = "2"
 fastrand = "2.3"
