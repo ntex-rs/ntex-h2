@@ -306,7 +306,12 @@ impl ServiceConfig {
     ///
     /// A `PING` waits behind queued output, so a slow peer can take longer to answer it. The
     /// connection stays open if during the interval the peer sent any frame or read a part of
-    /// the queued output, or if frames were not read because a service is not ready.
+    /// the queued output, or if frames were not read because a service is not ready or too many
+    /// service calls are in flight.
+    ///
+    /// While frames are not read, a closed connection is noticed only by a failed write. The
+    /// `PING` is therefore repeated every interval. With keep-alive disabled such a connection
+    /// can stay open until reading resumes.
     ///
     /// A zero duration disables keep-alive pings. The default is 10 seconds.
     pub fn set_ping_timeout(mut self, timeout: Seconds) -> Self {
@@ -353,18 +358,29 @@ impl ServiceConfig {
     #[must_use]
     #[deprecated(
         since = "4.10.0",
-        note = "has no effect, the stream limit and flow control bound in-flight service calls"
+        note = "has no effect, the connection derives the limit from the stream limit"
     )]
     /// Has no effect.
     ///
     /// The connection keeps reading frames while service calls are in flight, so a call that
-    /// waits for send capacity receives the peer's `WINDOW_UPDATE`. Concurrent streams are
-    /// limited by
-    /// [`set_max_concurrent_streams`](Self::set_max_concurrent_streams) and
-    /// received data by the receive windows. A publish service that is not
-    /// ready delays its calls. It pauses reading only when the connection starts.
+    /// waits for send capacity receives the peer's `WINDOW_UPDATE`. Reading pauses only while
+    /// the number of calls is at twice the
+    /// [stream limit](Self::set_max_concurrent_streams), at least 8,192 and at most 32,768.
+    /// A publish service that is not ready delays its calls. It pauses reading only when the
+    /// connection starts.
     pub fn set_max_inflight_messages(self, _: u16) -> Self {
         self
+    }
+
+    /// Number of in-flight service calls at which the connection stops reading frames.
+    ///
+    /// The receive windows limit bytes, not calls, so a peer can start a call with every byte.
+    /// Two calls per stream are always allowed, so open streams alone do not stop reading.
+    pub(crate) fn max_inflight_calls(&self) -> u32 {
+        self.remote_max_concurrent_streams
+            .unwrap_or(0)
+            .saturating_mul(2)
+            .clamp(consts::MIN_INFLIGHT_CALLS, consts::MAX_INFLIGHT_CALLS)
     }
 }
 

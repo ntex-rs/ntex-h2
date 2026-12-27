@@ -24,6 +24,11 @@ pub(crate) const DEFAULT_CAPACITY_TIMEOUT: Seconds = Seconds(5);
 // small the backpressure watermark is
 pub(crate) const MIN_BACKPRESSURE_OUTPUT: usize = 64 * 1024;
 
+// bounds of the in-flight service calls limit, see `ServiceConfig::max_inflight_calls()`.
+// Each waiting publish call holds one of the 65,535 wakers of the io
+pub(crate) const MIN_INFLIGHT_CALLS: u32 = 8 * 1024;
+pub(crate) const MAX_INFLIGHT_CALLS: u32 = 32 * 1024;
+
 pub(crate) const PREFACE_LEN: usize = 24;
 pub(crate) const PREFACE: Bytes = Bytes::from_static(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
 
