@@ -38,6 +38,10 @@
   oldest, clients may ignore them (RFC 9110 §15.2). Before, a server could exhaust the
   client's memory while the response was not read
 
+* Keep returning connection window to the peer while unread streams hold most of it
+  (RFC 9113 §6.9). Before, 49 unread streams could stall all other streams of a
+  connection with the default windows
+
 ## [4.10.1] - 2026-12-24
 
 * Accept frames up to `ServiceConfig::set_max_frame_size()` from the start of the
