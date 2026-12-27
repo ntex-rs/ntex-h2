@@ -3152,6 +3152,69 @@ async fn test_client_interim_responses() {
     assert!(!client.is_closed());
 }
 
+/// STATEMENT: A client stream keeps the 16 newest unread interim responses and never drops the
+/// final response.
+///
+/// HOW:
+/// - Inject statuses 103 to 122, 200 and an ending `ok` body before reading the stream.
+/// - Verify that it yields statuses 107 to 122, 200 and the ending data.
+/// - On another stream, inject 16 interim responses and read them, three times, and verify
+///   that all 48 are delivered in order.
+#[ntex::test]
+async fn test_client_unread_interim_responses_limit() {
+    async fn recv_status(rcv: &ntex_h2::client::RecvStream) -> u16 {
+        let msg = rcv.recv().await.unwrap();
+        let MessageKind::Headers { pseudo, eof, .. } = msg.kind else {
+            panic!("unexpected message: {msg:?}")
+        };
+        assert!(!eof);
+        pseudo.status.unwrap().as_u16()
+    }
+
+    let (client, srv) = limited_client(10);
+    sleep(Millis(50)).await;
+    let interim = |id: u8, status: u16| {
+        let s = status.to_string().into_bytes();
+        srv.write([0, 0, 5, 1, 4, 0, 0, 0, id, 0x08, 3, s[0], s[1], s[2]]);
+    };
+
+    let (_snd, rcv) = client
+        .send(Method::GET, "/".into(), HeaderMap::new(), true)
+        .await
+        .unwrap();
+    for status in 103..=122 {
+        interim(1, status);
+    }
+    srv.write([0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88]);
+    srv.write([0, 0, 2, 0, 1, 0, 0, 0, 1, b'o', b'k']);
+    sleep(Millis(50)).await;
+
+    for status in (107..=122).chain([200]) {
+        assert_eq!(recv_status(&rcv).await, status);
+    }
+    let msg = rcv.recv().await.unwrap();
+    assert!(
+        matches!(msg.kind, MessageKind::Eof(ntex_h2::StreamEof::Data(ref data, _)) if data == "ok"),
+        "{msg:?}"
+    );
+
+    // responses that are read do not count
+    let (_snd, rcv) = client
+        .send(Method::GET, "/".into(), HeaderMap::new(), true)
+        .await
+        .unwrap();
+    for start in [103, 119, 135] {
+        for status in start..start + 16 {
+            interim(3, status);
+        }
+        sleep(Millis(50)).await;
+        for status in start..start + 16 {
+            assert_eq!(recv_status(&rcv).await, status);
+        }
+    }
+    assert!(!client.is_closed());
+}
+
 /// STATEMENT: A HEAD response accepts the GET representation `content-length` without content
 /// and rejects a nonempty payload.
 ///

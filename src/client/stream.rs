@@ -8,6 +8,7 @@ use ntex_io::Waiter;
 use ntex_service::{Ctx, Service};
 use ntex_util::{HashMap, Stream as FutStream, future::Either, task::LocalWaker};
 
+use crate::consts::MAX_QUEUED_INTERIM;
 use crate::error::OperationError;
 use crate::frame::{Reason, StreamId, WindowSize};
 use crate::message::{Message, MessageKind};
@@ -62,6 +63,16 @@ impl Inflight {
                 self.response = Some(Either::Right(msgs));
             }
             Some(Either::Right(mut messages)) => {
+                // only interim responses are queued before an interim response, and a
+                // client may ignore them (RFC 9110 §15.2)
+                if messages.len() >= MAX_QUEUED_INTERIM && item.is_interim() {
+                    log::debug!(
+                        "{}: too many unread interim responses on {:?}, dropping the oldest",
+                        item.stream().tag(),
+                        item.id()
+                    );
+                    messages.pop_front();
+                }
                 messages.push_back(item);
                 self.response = Some(Either::Right(messages));
             }

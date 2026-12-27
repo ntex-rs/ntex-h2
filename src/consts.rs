@@ -16,6 +16,9 @@ pub(crate) const DEFAULT_RESET_STREAM_SECS: Seconds = Seconds(30);
 // limit of consecutive empty `DATA` frames that do not end the stream; they use
 // no receive window. Reaching it fails the connection with `ENHANCE_YOUR_CALM`
 pub(crate) const MAX_EMPTY_DATA_FRAMES: u8 = 10;
+// limit of unread interim (`1xx`) responses per client stream; they use no receive
+// window. The oldest one is dropped once it is reached
+pub(crate) const MAX_QUEUED_INTERIM: usize = 16;
 pub(crate) const DEFAULT_CONNECTION_WINDOW_SIZE: i32 = 4_194_304;
 pub(crate) const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: u32 = 48 * 1024;
 pub(crate) const DEFAULT_MAX_COUNTINUATIONS: usize = 5;
