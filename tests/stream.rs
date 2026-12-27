@@ -1574,3 +1574,108 @@ async fn unread_streams_do_not_stall_connection_window() {
     let _unread2 = receive(&srv, &streams[2], 5, 25_000).await;
     assert_eq!(srv.window_updates(0).await, [10_000]);
 }
+
+/// STATEMENT: A default stream window doubles up to 1,048,560 while the application consumes
+/// all received data.
+///
+/// HOW:
+/// - Receive a third of the current window, which makes an update due, and consume all of it.
+/// - Assert the stream `WindowUpdate` restores twice the window, for each size from 65,535 to
+///   524,280, and that the window of 1,048,560 is only restored.
+#[ntex::test]
+async fn stream_window_grows_while_data_is_consumed() {
+    const MAX: i32 = 1_048_560;
+
+    let (client, srv) = client().await;
+    let stream = open_response(&client, &srv, 1).await;
+    let _ = srv.frames().await;
+
+    for window in [65_535, 131_070, 262_140, 524_280, MAX, MAX] {
+        drop(receive(&srv, &stream, 1, window as usize / 3).await);
+        let grown = MAX.min(window * 2);
+        assert_eq!(
+            srv.window_updates(1).await,
+            [grown - window * 2 / 3],
+            "window: {window}"
+        );
+    }
+}
+
+/// STATEMENT: A stream window does not grow before an update is due, if received data is left
+/// unread or if the application configured the window size.
+///
+/// HOW:
+/// - Consume 21,844 received bytes, one below the update threshold of the default window, and
+///   assert no stream `WindowUpdate` is sent.
+/// - Receive 21,945 bytes on another stream, consume all but the last 100 and assert the
+///   update returns only the 21,845 consumed bytes.
+/// - Configure a window of 65,535, consume 21,845 received bytes and assert the same update.
+#[ntex::test]
+async fn stream_window_keeps_size() {
+    let (client, srv) = client().await;
+    let stream = open_response(&client, &srv, 1).await;
+    let _ = srv.frames().await;
+    drop(receive(&srv, &stream, 1, 21_844).await);
+    assert!(srv.window_updates(1).await.is_empty());
+
+    let stream = open_response(&client, &srv, 3).await;
+    let _ = srv.frames().await;
+    let consumed = receive(&srv, &stream, 3, 21_845).await;
+    let _unread = receive(&srv, &stream, 3, 100).await;
+    drop(consumed);
+    assert_eq!(srv.window_updates(3).await, [21_845]);
+
+    let cfg = SharedCfg::new("CLI")
+        .add(ntex_h2::ServiceConfig::new().set_initial_window_size(65_535))
+        .build();
+    let (client, srv) = client_with_cfg(cfg).await;
+    let stream = open_response(&client, &srv, 1).await;
+    let _ = srv.frames().await;
+    drop(receive(&srv, &stream, 1, 21_845).await);
+    assert_eq!(srv.window_updates(1).await, [21_845]);
+}
+
+/// STATEMENT: Stream windows of a connection grow together by at most half of the connection
+/// window, and a stream returns its growth once it is closed and all its data is consumed.
+///
+/// HOW:
+/// - Configure a connection window of 262,140, so two streams can double their windows. Consume
+///   21,845 bytes on streams 1, 3 and 5, and assert only the first two windows grow.
+/// - End stream 1 with unread data and assert the window of stream 5 still does not grow. Consume
+///   the data and assert it does.
+/// - End stream 3, which has no unread data, and assert the window of stream 7 grows.
+#[ntex::test]
+async fn stream_window_growth_is_limited_per_connection() {
+    const RESTORED: [i32; 1] = [21_845];
+    const GROWN: [i32; 1] = [65_535 + 21_845];
+
+    async fn consume(srv: &RawServer, stream: &(SendStream, RecvStream), id: u32) -> Vec<i32> {
+        drop(receive(srv, stream, id, 21_845).await);
+        srv.window_updates(id).await
+    }
+
+    let cfg = SharedCfg::new("CLI")
+        .add(ntex_h2::ServiceConfig::new().set_initial_connection_window_size(262_140))
+        .build();
+    let (client, srv) = client_with_cfg(cfg).await;
+    let mut streams = Vec::new();
+    for id in [1, 3, 5, 7] {
+        streams.push(open_response(&client, &srv, id).await);
+    }
+    let _ = srv.frames().await;
+
+    assert_eq!(consume(&srv, &streams[0], 1).await, GROWN);
+    assert_eq!(consume(&srv, &streams[1], 3).await, GROWN);
+    assert_eq!(consume(&srv, &streams[2], 5).await, RESTORED);
+
+    let unread = receive(&srv, &streams[0], 1, 100).await;
+    srv.data(1, "", true);
+    assert!(matches!(next(&streams[0].1).await, MessageKind::Eof(_)));
+    assert_eq!(consume(&srv, &streams[2], 5).await, RESTORED);
+    drop(unread);
+    assert_eq!(consume(&srv, &streams[2], 5).await, GROWN);
+
+    srv.data(3, "", true);
+    assert!(matches!(next(&streams[1].1).await, MessageKind::Eof(_)));
+    assert_eq!(consume(&srv, &streams[3], 7).await, GROWN);
+}

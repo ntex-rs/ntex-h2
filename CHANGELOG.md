@@ -42,6 +42,10 @@
   (RFC 9113 §6.9). Before, 49 unread streams could stall all other streams of a
   connection with the default windows
 
+* Grow the default stream receive window from 65,535 up to 1,048,560 bytes while the
+  application keeps up with the peer. Before, a stream received at most 64 KiB per
+  round trip. A size set with `ServiceConfig::set_initial_window_size()` stays fixed
+
 ## [4.10.1] - 2026-12-24
 
 * Accept frames up to `ServiceConfig::set_max_frame_size()` from the start of the
