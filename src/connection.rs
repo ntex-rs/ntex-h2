@@ -48,7 +48,8 @@ bitflags::bitflags! {
         const RECV_FRAME              = 0b0010_0000_0000;
         /// Output waited for the transport at the last keep-alive check.
         const WRITE_BLOCKED           = 0b0100_0000_0000;
-        /// The services are not ready, so frames are not read.
+        /// The services are not ready, so frames are not read. Not set for a
+        /// pause at the in-flight calls limit.
         const READ_PAUSED             = 0b1000_0000_0000;
         /// A read pause ended since the last deadline.
         const READ_RESUMED            = 0b0001_0000_0000_0000;
@@ -77,6 +78,8 @@ pub(crate) struct ConnectionState {
     active_local_streams: Cell<u32>,
     // reserved local streams, not opened yet
     reserved_streams: Cell<u32>,
+    // service calls in flight, frames are not read at the limit
+    inflight_calls: Cell<u32>,
     readiness: RefCell<VecDeque<pool::Sender<()>>>,
     // capacity change notification
     on_capacity: Cell<Option<Rc<dyn Fn()>>>,
@@ -191,6 +194,7 @@ impl Connection {
             active_remote_streams: Cell::new(0),
             active_local_streams: Cell::new(0),
             reserved_streams: Cell::new(0),
+            inflight_calls: Cell::new(0),
             rst_count: Cell::new(0),
             streams_count: Cell::new(0),
             empty_data: Cell::new(0),
@@ -1651,7 +1655,8 @@ impl Connection {
         // It is received by the next deadline once reading resumes.
         let paused = con
             .flags()
-            .intersects(ConnectionFlags::READ_PAUSED | ConnectionFlags::READ_RESUMED);
+            .intersects(ConnectionFlags::READ_PAUSED | ConnectionFlags::READ_RESUMED)
+            || con.0.inflight_calls.get() >= con.config().max_inflight_calls();
         con.unset_flags(ConnectionFlags::READ_RESUMED);
 
         if settings && !paused {
@@ -1670,6 +1675,9 @@ impl Connection {
     /// A ping waits behind queued output, so a slow reader can take several
     /// intervals to acknowledge it. The peer is not silent if since the last
     /// check it sent a frame or took a part of the waiting output.
+    ///
+    /// While frames are not read, a closed transport shows only when a write
+    /// fails, so the ping is repeated unless other output waits.
     fn keepalive(&self, paused: bool) {
         let mut flags = self.flags();
         if flags.contains(ConnectionFlags::SETTINGS_TIMEOUT) {
@@ -1686,7 +1694,7 @@ impl Connection {
         flags.set(ConnectionFlags::WRITE_BLOCKED, blocked);
         self.0.flags.set(flags);
 
-        if !flags.contains(ConnectionFlags::RECV_PONG) {
+        if !flags.contains(ConnectionFlags::RECV_PONG) && (!paused || blocked) {
             if silent {
                 self.0.io.notify_timeout();
             }
@@ -1708,6 +1716,28 @@ impl Connection {
     pub(crate) fn pause_read(&self) -> ReadPause<'_> {
         self.set_flags(ConnectionFlags::READ_PAUSED);
         ReadPause(self)
+    }
+
+    /// Counts a service call as in flight until the guard is dropped.
+    ///
+    /// The dispatcher does not read frames at the limit, so the settings and
+    /// keep-alive timeouts are suspended.
+    pub(crate) fn track_call(&self) -> InflightCall<'_> {
+        self.0.inflight_calls.set(self.0.inflight_calls.get() + 1);
+        InflightCall(self)
+    }
+}
+
+/// In-flight call guard, see [`Connection::track_call`].
+pub(crate) struct InflightCall<'a>(&'a Connection);
+
+impl Drop for InflightCall<'_> {
+    fn drop(&mut self) {
+        let calls = self.0.0.inflight_calls.get();
+        self.0.0.inflight_calls.set(calls - 1);
+        if calls == self.0.config().max_inflight_calls() {
+            self.0.set_flags(ConnectionFlags::READ_RESUMED);
+        }
     }
 }
 
@@ -2056,17 +2086,21 @@ mod tests {
 
     /// STATEMENT: An unanswered keep-alive ping or local `SETTINGS` times out only if frames are
     /// read, and a ping only if none is received. The timeout is reported until the connection
-    /// is closed.
+    /// is closed. The ping is repeated while frames are not read, unless other output waits.
     ///
     /// HOW:
     /// - Create a client connection whose settings are not acknowledged, and send a ping by
     ///   expiring the ping deadline through `Connection::timer_expired`.
     /// - Expire the ping deadline after a received frame, then both deadlines while a
     ///   `pause_read` guard is held and once more after it is dropped, and verify each call
-    ///   schedules them again without an I/O timeout.
-    /// - Expire the ping deadline twice more and verify both calls report an I/O timeout.
+    ///   schedules them again without an I/O timeout and only these calls send a ping.
+    /// - Do the same while the number of `track_call` guards is at the in-flight limit, then
+    ///   once more with a full peer buffer and verify no ping is sent.
+    /// - Expire the ping deadline twice more and verify both calls report an I/O timeout and
+    ///   send no ping.
     /// - Expire the settings deadline and verify it reports a timeout too and sets
-    ///   `SETTINGS_TIMEOUT`, and only one ping is sent in total.
+    ///   `SETTINGS_TIMEOUT`.
+    /// - Acknowledge the first ping and verify only the ack for the last one counts.
     /// - Receive the settings acknowledgment and verify it clears `SETTINGS_TIMEOUT`.
     #[ntex::test]
     async fn test_timeouts_while_peer_is_alive() {
@@ -2104,28 +2138,59 @@ mod tests {
             )
         };
         assert!(!expire(false, true));
+        assert_eq!(con.pings_count(), 1);
+        let first = con.0.ping_payload.get();
 
         con.recv_half()
             .frame_received(&frame::Settings::default().into())
             .unwrap();
         assert!(!expire(false, true));
+        assert_eq!(con.pings_count(), 1);
 
         let pause = con.pause_read();
         assert!(!expire(true, true));
         assert!(!expire(true, true));
         drop(pause);
         assert!(!expire(true, true));
+        assert_eq!(con.pings_count(), 4);
 
-        assert!(expire(false, true));
-        assert!(expire(false, true));
-        assert!(!con.flags().contains(super::ConnectionFlags::SETTINGS_TIMEOUT));
-        assert!(expire(true, false));
-        assert!(con.flags().contains(super::ConnectionFlags::SETTINGS_TIMEOUT));
+        let limit = con.config().max_inflight_calls();
+        let calls: Vec<_> = (0..limit).map(|_| con.track_call()).collect();
+        assert!(!expire(true, true));
+        assert!(!expire(true, true));
+        assert_eq!(con.pings_count(), 6);
 
         io.flush(true).await.unwrap();
         let frames = client_frames(&peer, &codec);
         let pings = frames.iter().filter(|frm| matches!(frm, frame::Frame::Ping(_)));
-        assert_eq!(pings.count(), 1, "{frames:?}");
+        assert_eq!(pings.count(), 6, "{frames:?}");
+
+        peer.remote_buffer_cap(0);
+        assert!(!expire(true, true));
+        sleep(Millis(50)).await;
+        assert!(io.is_write_blocked());
+        assert!(!expire(true, true));
+        assert_eq!(con.pings_count(), 7);
+        peer.remote_buffer_cap(1024 * 1024);
+        io.flush(true).await.unwrap();
+        assert!(!io.is_write_blocked());
+
+        drop(calls);
+        assert!(!expire(true, true));
+        assert_eq!(con.pings_count(), 8);
+
+        assert!(expire(false, true));
+        assert!(expire(false, true));
+        assert_eq!(con.pings_count(), 8);
+        assert!(!con.flags().contains(super::ConnectionFlags::SETTINGS_TIMEOUT));
+        assert!(expire(true, false));
+        assert!(con.flags().contains(super::ConnectionFlags::SETTINGS_TIMEOUT));
+
+        con.recv_half().recv_pong(&frame::Ping::pong(first));
+        assert!(!con.flags().contains(super::ConnectionFlags::RECV_PONG));
+        let last = con.0.ping_payload.get();
+        con.recv_half().recv_pong(&frame::Ping::pong(last));
+        assert!(con.flags().contains(super::ConnectionFlags::RECV_PONG));
 
         con.recv_half().recv_settings(frame::Settings::ack()).unwrap();
         assert!(!con.flags().contains(super::ConnectionFlags::SETTINGS_TIMEOUT));

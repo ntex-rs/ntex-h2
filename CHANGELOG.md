@@ -19,6 +19,14 @@
 * Do not time out these answers while the connection start waits for the publish
   or control service to be ready, because they are not read then
 
+* Stop reading frames while too many publish calls of a connection wait: twice the
+  stream limit, at least 8,192 and at most 32,768. Since 4.10.0 a client could panic
+  the worker with about 65,536 one-byte `DATA` frames if the publish service was
+  slow or limited
+
+* Repeat the keep-alive `PING` while frames are not read, so a closed connection is
+  noticed
+
 ## [4.10.1] - 2026-12-24
 
 * Accept frames up to `ServiceConfig::set_max_frame_size()` from the start of the

@@ -32,15 +32,20 @@ fn boxed<'a, T>(fut: impl Future<Output = T> + 'a) -> BoxFuture<'a, T> {
 ///
 /// The connection timer reports only a peer that is gone, so its timeouts also stop
 /// the dispatcher while handlers run.
+///
+/// Reading pauses at `ServiceConfig::max_inflight_calls()`. Calls are tracked with
+/// `Connection::track_call()`, so the connection timer knows about the pause.
 pub(crate) fn io_dispatcher<Err: 'static, PErr: 'static>(
     io: IoBoxed,
     codec: Codec,
     disp: Dispatcher<Err, PErr>,
 ) -> IoDispatcher<Codec, Err> {
     let extra = io.cfg().write_backpressure().max(consts::MIN_BACKPRESSURE_OUTPUT);
+    let max_inflight = disp.inner.connection.config().max_inflight_calls();
     IoDispatcher::new(io, codec, Pipeline::new((), disp))
         .read_during_backpressure(extra)
         .stop_on_notify_timeout()
+        .max_inflight(max_inflight)
 }
 
 /// HTTP/2 connection dispatcher service, for both client and server.
@@ -203,6 +208,7 @@ impl<Err: 'static, PErr: 'static> Dispatcher<Err, PErr> {
 
     async fn go_away(&self, frm: GoAway) -> CallResult<Err> {
         log::trace!("{}: Processing GoAway: {:#?}", self.connection.tag(), frm);
+        let _call = self.inner.connection.track_call();
         // without open streams `recv_go_away()` closes the connection
         self.inner.connection.io().set_close_reason(CloseReason::PeerGone);
         let reason = frm.reason();
@@ -444,6 +450,7 @@ where
     PErr: 'static,
     F: Future<Output = Result<(), PErr>>,
 {
+    let _call = inner.connection.track_call();
     let result = if watch_reset {
         // a reset or a closed connection wakes all publish calls of the stream
         let waiter = stream.on_reset();

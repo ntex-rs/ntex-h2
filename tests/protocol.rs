@@ -1,7 +1,7 @@
 //! Connection level protocol handling over an in-memory transport.
-use std::cell::Cell;
+use std::{cell::Cell, rc::Rc};
 
-use ntex::channel::{mpsc, oneshot};
+use ntex::channel::{condition::Condition, mpsc, oneshot};
 use ntex::error::Error;
 use ntex::http::{HeaderMap, Method, StatusCode};
 use ntex::io::{Io, IoConfig, testing::IoTest};
@@ -1641,4 +1641,149 @@ async fn publish_limit_keeps_reading() {
             .unwrap();
     }
     assert!(payload(EXTRA as usize).await);
+}
+
+/// Counts calls and holds them until it is open.
+#[derive(Clone, Default)]
+struct Gate(Rc<GateState>);
+
+#[derive(Default)]
+struct GateState {
+    calls: Cell<usize>,
+    open: Cell<bool>,
+    opened: Condition,
+}
+
+impl ntex::service::Service<(), Message> for Gate {
+    type Res = ();
+    type Error = &'static str;
+
+    async fn call(&self, _: Message, _: ntex::service::Ctx<'_, Self, ()>) -> Result<(), Self::Error> {
+        self.0.calls.set(self.0.calls.get() + 1);
+        if !self.0.open.get() {
+            self.0.opened.wait().await;
+        }
+        Ok(())
+    }
+}
+
+/// STATEMENT: The connection stops reading frames while the number of waiting publish calls is
+/// at the limit, which grows with the stream limit. The peer's answers that are not read then do
+/// not time out, and all frames are delivered once the calls complete.
+///
+/// HOW:
+/// - Set one-second ping and settings timeouts, and start a server whose publish calls wait for
+///   a `Gate`, with the default stream limit and with a limit of 5,000 streams.
+/// - Open a stream and send more one-byte `Data` frames than the call limit, then the settings
+///   acknowledgment and a `Ping`.
+/// - Wait for 2.5 seconds and assert the number of calls is 8,192 and 10,000.
+/// - Open the gate, answer the keep-alive `Ping`, and assert the client's `Ping` is acknowledged
+///   without a `GoAway` and every frame was published.
+#[ntex::test]
+async fn waiting_publish_calls_pause_reading() {
+    const EXTRA: usize = 100;
+
+    for (streams, limit) in [(256, 8_192), (5_000, 10_000)] {
+        let (cli, srv) = IoTest::create();
+        cli.remote_buffer_cap(1024 * 1024);
+        srv.remote_buffer_cap(1024 * 1024);
+
+        let cfg = SharedCfg::new("SRV")
+            .add(
+                ServiceConfig::new()
+                    .set_max_concurrent_streams(streams)
+                    .set_ping_timeout(Seconds(1))
+                    .set_settings_timeout(Seconds(1)),
+            )
+            .build();
+        let gate = Gate::default();
+        let publish = gate.clone();
+        ntex::rt::spawn(async move {
+            let publish = fn_factory(async move |_: &()| Ok::<_, std::io::Error>(publish.clone()));
+            let _ = server::Server::new(publish).run(Io::new(srv, cfg)).await;
+        });
+
+        let io = Io::new(cli, SharedCfg::default());
+        let codec = Codec::default();
+        let data = raw_frame(0, 0, 1, b"x").repeat(limit + EXTRA);
+        let _ = io.with_write_src(|dst| dst.extend_from_slice(PREFACE));
+        io.send(frame::Settings::default().into(), &codec).await.unwrap();
+        io.send(request(1, "/", false), &codec).await.unwrap();
+        let _ = io.with_write_src(|dst| dst.extend_from_slice(&data));
+        io.send(frame::Settings::ack().into(), &codec).await.unwrap();
+        io.send(frame::Ping::new(*b"pingpong").into(), &codec)
+            .await
+            .unwrap();
+
+        sleep(Millis(2_500)).await;
+        assert_eq!(gate.0.calls.get(), limit);
+
+        gate.0.open.set(true);
+        gate.0.opened.notify(());
+        timeout(Millis(3_000), async {
+            loop {
+                match io.recv(&codec).await.unwrap().unwrap() {
+                    Frame::Ping(ping) if ping.is_ack() => break,
+                    Frame::Ping(ping) => {
+                        let pong = frame::Ping::pong(ping.into_payload());
+                        io.send(pong.into(), &codec).await.unwrap();
+                    }
+                    Frame::Settings(_) | Frame::WindowUpdate(_) => {}
+                    frm => panic!("expected PING: {frm:?}"),
+                }
+            }
+        })
+        .await
+        .expect("no PING ack");
+        assert_eq!(gate.0.calls.get(), 1 + limit + EXTRA);
+    }
+}
+
+/// STATEMENT: A client that disconnects while frames are not read is noticed, also if its last
+/// keep-alive `Ping` is not acknowledged.
+///
+/// HOW:
+/// - Set a one-second ping timeout and start a server on a TCP connection whose publish calls
+///   wait for a `Gate`.
+/// - Open a stream and send more one-byte `Data` frames than the call limit.
+/// - Wait until the server sent a `Ping`, close the client, and assert the server connection
+///   ends within 10 seconds while the gate is closed.
+#[ntex::test]
+async fn disconnect_is_noticed_while_reading_is_paused() {
+    const LIMIT: usize = 8_192;
+
+    let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let cli = std::net::TcpStream::connect(lst.local_addr().unwrap()).unwrap();
+    let srv = lst.accept().unwrap().0;
+
+    let cfg = SharedCfg::new("SRV")
+        .add(ServiceConfig::new().set_ping_timeout(Seconds(1)))
+        .build();
+    let gate = Gate::default();
+    let publish = gate.clone();
+    let (tx, rx) = oneshot::channel();
+    ntex::rt::spawn(async move {
+        let publish = fn_factory(async move |_: &()| Ok::<_, std::io::Error>(publish.clone()));
+        let io = ntex::rt::from_tcp_stream(srv, cfg).unwrap();
+        let _ = server::Server::new(publish).run(io).await;
+        let _ = tx.send(());
+    });
+
+    let io = ntex::rt::from_tcp_stream(cli, SharedCfg::default()).unwrap();
+    let codec = Codec::default();
+    let data = raw_frame(0, 0, 1, b"x").repeat(LIMIT + 100);
+    let _ = io.with_write_src(|dst| dst.extend_from_slice(PREFACE));
+    io.send(frame::Settings::default().into(), &codec).await.unwrap();
+    io.send(request(1, "/", false), &codec).await.unwrap();
+    let _ = io.with_write_src(|dst| dst.extend_from_slice(&data));
+    io.flush(true).await.unwrap();
+
+    while !matches!(io.recv(&codec).await.unwrap().unwrap(), Frame::Ping(_)) {}
+    assert_eq!(gate.0.calls.get(), LIMIT);
+    drop(io);
+
+    timeout(Millis(10_000), rx)
+        .await
+        .expect("the disconnect is not noticed")
+        .unwrap();
 }
