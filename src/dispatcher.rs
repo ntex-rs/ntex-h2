@@ -1,5 +1,5 @@
 use std::task::{Context, Poll, ready};
-use std::{cell::Cell, future, future::Future, pin::Pin, rc::Rc};
+use std::{cell::Cell, future, future::Future, pin::Pin, pin::pin, rc::Rc};
 
 use ntex_dispatcher::{DispatchItem, Dispatcher as IoDispatcher, Reason as DispReason};
 use ntex_error::Error;
@@ -29,13 +29,18 @@ fn boxed<'a, T>(fut: impl Future<Output = T> + 'a) -> BoxFuture<'a, T> {
 /// drains. Payload senders wait for the end of backpressure, so mostly headers
 /// and replies to received frames add output. The dispatcher stops reading once
 /// they add as much as the backpressure watermark.
+///
+/// The connection timer reports only a peer that is gone, so its timeouts also stop
+/// the dispatcher while handlers run.
 pub(crate) fn io_dispatcher<Err: 'static, PErr: 'static>(
     io: IoBoxed,
     codec: Codec,
     disp: Dispatcher<Err, PErr>,
 ) -> IoDispatcher<Codec, Err> {
     let extra = io.cfg().write_backpressure().max(consts::MIN_BACKPRESSURE_OUTPUT);
-    IoDispatcher::new(io, codec, Pipeline::new((), disp)).read_during_backpressure(extra)
+    IoDispatcher::new(io, codec, Pipeline::new((), disp))
+        .read_during_backpressure(extra)
+        .stop_on_notify_timeout()
 }
 
 /// HTTP/2 connection dispatcher service, for both client and server.
@@ -302,11 +307,23 @@ where
 
     #[inline]
     async fn ready(&self, _: Ctx<'_, Self, ()>) -> Result<(), Self::Error> {
-        let (res1, res2) = if let Some(ctl) = &self.inner.control {
-            join(self.inner.publish.ready(), ctl.ready()).await
-        } else {
-            (self.inner.publish.ready().await, Ok(()))
-        };
+        let mut ready = pin!(async {
+            if let Some(ctl) = &self.inner.control {
+                join(self.inner.publish.ready(), ctl.ready()).await
+            } else {
+                (self.inner.publish.ready().await, Ok(()))
+            }
+        });
+        let mut pause = None;
+        let (res1, res2) = future::poll_fn(|cx| {
+            let result = ready.as_mut().poll(cx);
+            if result.is_pending() && pause.is_none() {
+                pause = Some(self.inner.connection.pause_read());
+            }
+            result
+        })
+        .await;
+        drop(pause);
 
         match (res1, res2) {
             // the control service failed, so connection events cannot be
@@ -356,7 +373,7 @@ where
             }
             DispatchItem::Control(_) => return Either::Right(Either::Left(future::ready(Ok(None)))),
         };
-        if let Err(err) = self.connection.check_first_frame(&frame) {
+        if let Err(err) = self.connection.frame_received(&frame) {
             return self.handle_message(Err(Either::Left(err)));
         }
         match frame {

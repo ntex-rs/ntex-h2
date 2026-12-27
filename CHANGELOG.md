@@ -1,11 +1,23 @@
 # Changes
 
-## [4.11.0] - unreleased
+## [4.11.0] - 2026-12-28
 
 * Keep reading frames during write backpressure (RFC 9113 §5.2.2). Before, a
   connection stalled when both endpoints reached their write backpressure limit
   at the same time. Reading stops once headers and replies add as much output as
   `IoConfig::set_write_backpressure()`, at least 64 KiB
+
+* Do not close a connection because its peer reads slowly. A keep-alive `PING`
+  waits behind queued output, so its answer could miss
+  `ServiceConfig::set_ping_timeout()`. The connection is now closed only if the
+  peer also sent no frame and read no queued output since the last check
+
+* Close a connection if the peer does not answer a `PING` or acknowledge
+  `SETTINGS` (RFC 9113 §6.5.3) while a handler runs. Before, the timeout was
+  ignored and never checked again
+
+* Do not time out these answers while the publish or control service is not
+  ready, because they are not read then
 
 ## [4.10.1] - 2026-12-24
 
