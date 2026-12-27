@@ -1,5 +1,5 @@
 #![recursion_limit = "256"]
-use std::{cell::Cell, io, net, rc::Rc, time::SystemTime};
+use std::{cell::Cell, cell::RefCell, io, net, rc::Rc, time::SystemTime};
 
 use ::openssl::ssl::{AlpnError, SslAcceptor, SslConnector, SslFiletype, SslMethod, SslVerifyMode};
 use ntex::http::{self, HeaderMap, HttpService, Method, Response, test};
@@ -1178,8 +1178,8 @@ async fn test_invalid_settings_reason() {
 /// repeated overflow hits the reset limit.
 ///
 /// HOW:
-/// - Keep one request open, open excess streams, and assert `Reason::REFUSED_STREAM` resets
-///   even when data follows a refused stream.
+/// - Acknowledge the server `Settings`, keep one request open, open excess streams, and assert
+///   `Reason::REFUSED_STREAM` resets even when data follows a refused stream.
 /// - Open an excess stream with `END_STREAM` and assert later data on it gets
 ///   `Reason::STREAM_CLOSED`.
 /// - Send a `Ping` and verify its acknowledgement shows the connection remains usable.
@@ -1201,6 +1201,7 @@ async fn test_refuse_on_overflow() {
     let _ = io.recv(&codec).await;
     let _ = io.recv(&codec).await;
     let _ = io.recv(&codec).await;
+    io.encode(frame::Settings::ack().into(), &codec).unwrap();
 
     let id = frame::StreamId::CLIENT;
     let pseudo = frame::PseudoHeaders {
@@ -1262,6 +1263,52 @@ async fn test_refuse_on_overflow() {
         assert!(u32::from(id) < 64, "reset limit is not reached");
     }
     assert!(io.recv(&codec).await.unwrap().is_none());
+}
+
+/// STATEMENT: Streams refused before the peer acknowledged `Settings` do not count toward the
+/// reset limit, because the peer does not know the stream limit yet (RFC 9113 §6.5.3).
+///
+/// HOW:
+/// - Connect to a server with a limit of one stream and do not acknowledge its `Settings`.
+/// - Open 30 streams and assert that all but the first get `Reason::REFUSED_STREAM`.
+/// - Send a `Ping` and verify its acknowledgement shows the connection remains usable.
+#[ntex::test]
+async fn test_refuse_before_settings_ack() {
+    let srv = start_server().await;
+    let io = connect(srv.addr()).await;
+    let codec = Codec::default();
+    let _ = io.with_write_src(|buf| buf.extend_from_slice(&PREFACE));
+    io.encode(frame::Settings::default().into(), &codec).unwrap();
+
+    // settings & window
+    let _ = io.recv(&codec).await;
+    let _ = io.recv(&codec).await;
+    let _ = io.recv(&codec).await;
+
+    for id in (1..61).step_by(2) {
+        let pseudo = frame::PseudoHeaders {
+            method: Some(Method::GET),
+            scheme: Some("HTTPS".into()),
+            authority: Some("localhost".into()),
+            path: Some("/".into()),
+            ..Default::default()
+        };
+        // the first stream stays open
+        let hdrs = frame::Headers::new(id.into(), pseudo, HeaderMap::new(), id != 1);
+        io.send(hdrs.into(), &codec).await.unwrap();
+        if id == 1 {
+            continue;
+        }
+        let res = get_reset(io.recv(&codec).await.unwrap().unwrap());
+        assert_eq!(res.stream_id(), frame::StreamId::from(id));
+        assert_eq!(res.reason(), Reason::REFUSED_STREAM);
+    }
+
+    io.send(frame::Ping::new([1; 8]).into(), &codec).await.unwrap();
+    match io.recv(&codec).await.unwrap().unwrap() {
+        frame::Frame::Ping(ping) => assert!(ping.is_ack()),
+        frm => panic!("unexpected frame: {frm:?}"),
+    }
 }
 
 /// STATEMENT: Discarded padding returns flow-control capacity even when delivered data stays
@@ -3414,4 +3461,86 @@ async fn test_goaway_with_stream_id() {
     let res = goaway(io.recv(&codec).await.unwrap().unwrap());
     assert_eq!(res.reason(), Reason::PROTOCOL_ERROR);
     assert_eq!(res.last_stream_id(), frame::StreamId::from(1));
+}
+
+/// STATEMENT: No stream above the last stream ID of an error `GOAWAY` reaches the publish
+/// service, because the peer can retry it (RFC 9113 §6.8).
+///
+/// HOW:
+/// - Send three requests, a request that fails the connection, more requests and `DATA` for
+///   one of them in one write. Streams with a server ID are connection errors, and the publish
+///   service fails for stream 7.
+/// - Delay the control service, so frames are handled before `GOAWAY` is sent. It sets its own
+///   reason for connection errors.
+/// - Read until `GoAway`, assert the reason of the control service and the last stream
+///   identifier, and assert that nothing follows it.
+/// - Wait for the server to complete and assert the publish service received no request above
+///   that identifier.
+#[ntex::test]
+async fn test_no_streams_above_goaway() {
+    use ntex::io::{Io, testing::IoTest};
+    use ntex_h2::{Control, Message, control, server};
+
+    for (ids, reason, last) in [
+        ([1, 3, 5, 2, 9, 11, 13, 4], Reason::ENHANCE_YOUR_CALM, 5),
+        ([1, 3, 5, 7, 9, 11, 13, 15], Reason::INTERNAL_ERROR, 7),
+    ] {
+        let (cli, srv) = IoTest::create();
+        cli.remote_buffer_cap(1_000_000);
+        srv.remote_buffer_cap(1_000_000);
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen2 = seen.clone();
+        let server = ntex::rt::spawn(async move {
+            let _ = server::Server::new(async move |msg: Message| {
+                let id = u32::from(msg.id());
+                if matches!(msg.kind, MessageKind::Headers { .. }) {
+                    seen2.borrow_mut().push(id);
+                }
+                if id == 7 { Err(()) } else { Ok(()) }
+            })
+            .control(async move |msg: Control<()>| {
+                sleep(Millis(50)).await;
+                Ok::<_, ()>(match msg {
+                    Control::Disconnect(control::Reason::ProtocolError(err)) => {
+                        err.reason(Reason::ENHANCE_YOUR_CALM).ack()
+                    }
+                    msg => msg.ack(),
+                })
+            })
+            .run(Io::new(srv, SharedCfg::default()))
+            .await;
+        });
+
+        let io = Io::new(cli, SharedCfg::default());
+        let codec = Codec::default();
+        let _ = io.with_write_src(|buf| buf.extend_from_slice(&PREFACE));
+        io.encode(frame::Settings::default().into(), &codec).unwrap();
+        for id in ids {
+            let pseudo = frame::PseudoHeaders {
+                method: Some(Method::GET),
+                scheme: Some("http".into()),
+                authority: Some("localhost".into()),
+                path: Some("/".into()),
+                ..Default::default()
+            };
+            let hdrs = frame::Headers::new(id.into(), pseudo, HeaderMap::new(), false);
+            io.encode(hdrs.into(), &codec).unwrap();
+        }
+        let data = frame::Data::new(9.into(), Bytes::from_static(b"data"));
+        io.encode(data.into(), &codec).unwrap();
+
+        let res = loop {
+            if let frame::Frame::GoAway(res) = io.recv(&codec).await.unwrap().unwrap() {
+                break res;
+            }
+        };
+        assert_eq!(res.reason(), reason);
+        assert_eq!(res.last_stream_id(), frame::StreamId::from(last));
+        assert!(io.recv(&codec).await.unwrap().is_none());
+
+        ntex::time::timeout(Millis(1_000), server).await.unwrap().unwrap();
+        let seen = seen.borrow();
+        assert_eq!(seen.last(), Some(&last), "{reason:?}: {seen:?}");
+    }
 }

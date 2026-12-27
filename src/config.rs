@@ -225,8 +225,9 @@ impl ServiceConfig {
     /// legal. With 0, the peer cannot open streams.
     ///
     /// A stream above the limit is reset with `REFUSED_STREAM`. Refused streams count toward
-    /// the rapid-reset limit: once at least 10 streams were opened and about half of the
-    /// recent ones were reset, the connection is closed with `GOAWAY(ENHANCE_YOUR_CALM)`
+    /// the rapid-reset limit after the peer acknowledged the local `SETTINGS`: once at least 10
+    /// streams were opened and about half of the recent ones were reset, the connection is
+    /// closed with `GOAWAY(ENHANCE_YOUR_CALM)`
     /// ([`ConnectionError::StreamResetsLimit`](crate::ConnectionError::StreamResetsLimit)).
     ///
     /// The default is 256.
