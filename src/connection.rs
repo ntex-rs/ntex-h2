@@ -102,7 +102,7 @@ pub(crate) struct ConnectionState {
     // payload of the last keep-alive ping
     ping_payload: Cell<[u8; 8]>,
     // written output at the last keep-alive check
-    write_total: Cell<u64>,
+    write_total: Cell<u32>,
     // shared timer registration of settings and keep-alive deadlines
     timer_id: Cell<u64>,
     // last stream opened by the peer
