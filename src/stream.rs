@@ -161,6 +161,8 @@ pub(crate) struct StreamState {
     /// Receive part
     recv: Cell<HalfState>,
     recv_window: Cell<Window>,
+    /// size the receive window is replenished to, see `grow_recv_window()`
+    max_recv_window: Cell<i32>,
     recv_size: Cell<u32>,
     /// Send part
     send: Cell<HalfState>,
@@ -282,6 +284,7 @@ impl StreamState {
     #[allow(clippy::used_underscore_binding)]
     fn review_state(&self) {
         if self.recv.get().is_closed() {
+            self.release_recv_growth();
             // wakes the publish calls and reset waiters of the stream
             self.con.io().wake(waiter_tag(self.id));
 
@@ -341,49 +344,79 @@ impl StreamState {
         self.recv_size.set(size);
 
         // the peer does not send data to a closed stream
-        let mut window = self.recv_window.get();
-        let (max, threshold) = self.recv_window_limits();
-        if !self.recv.get().is_closed()
-            && let Some(val) = window.update(size, max, threshold)
-        {
-            #[cfg(feature = "trace")]
-            log::trace!(
-                "{}: {:?} capacity decresed below threshold {threshold} increase by {val} ({max})",
-                self.tag(),
-                self.id,
-            );
-            self.recv_window.set(window);
-            self.con.encode(WindowUpdate::new(self.id, val));
+        if self.recv.get().is_closed() {
+            self.release_recv_growth();
+        } else {
+            if size == 0 {
+                self.grow_recv_window();
+            }
+            let mut window = self.recv_window.get();
+            let (max, threshold) = self.recv_window_limits();
+            if let Some(val) = window.update(size, max, threshold) {
+                #[cfg(feature = "trace")]
+                log::trace!(
+                    "{}: {:?} capacity decresed below threshold {threshold} increase by {val} ({max})",
+                    self.tag(),
+                    self.id,
+                );
+                self.recv_window.set(window);
+                self.con.encode(WindowUpdate::new(self.id, val));
+            }
         }
 
         // connection level recv window
         self.con.data_consumed(consumed);
     }
 
-    /// Returns the receive window limit and its update threshold.
+    /// Doubles the size of the receive window if a `WINDOW_UPDATE` is due.
+    ///
+    /// Called when no received data is left unread. The application keeps up with the
+    /// peer then, and the window limits the throughput to its size per round trip.
+    fn grow_recv_window(&self) {
+        let max = self.max_recv_window.get();
+        let new_max = max.saturating_mul(2).min(self.con.config().max_window_sz);
+        if new_max > max
+            && max - self.recv_window.get().window_size >= max / 3
+            && self.con.reserve_recv_growth(new_max - max)
+        {
+            self.max_recv_window.set(new_max);
+        }
+    }
+
+    /// Returns the growth of the receive window to the connection, once the stream is closed
+    /// and has no unread data.
+    fn release_recv_growth(&self) {
+        if self.recv_size.get() == 0 {
+            let window_sz = self.con.config().window_sz;
+            let growth = self.max_recv_window.replace(window_sz) - window_sz;
+            self.con.release_recv_growth(growth);
+        }
+    }
+
+    /// Returns the size the receive window is replenished to and its update threshold.
     ///
     /// Until the peer acknowledges local settings, stream windows start from the
     /// default initial window, and the acknowledgment grants the configured
     /// increase to every open stream. A larger limit before it would grant the
     /// increase twice.
     fn recv_window_limits(&self) -> (i32, WindowSize) {
-        let cfg = self.con.config();
-        if self.con.settings_processed() || cfg.window_sz <= frame::DEFAULT_INITIAL_WINDOW_SIZE {
-            (cfg.window_sz, cfg.window_sz_threshold)
+        let max = if self.con.settings_processed()
+            || self.con.config().window_sz <= frame::DEFAULT_INITIAL_WINDOW_SIZE
+        {
+            self.max_recv_window.get()
         } else {
-            (
-                frame::DEFAULT_INITIAL_WINDOW_SIZE,
-                frame::DEFAULT_INITIAL_WINDOW_SIZE.cast_unsigned() / 3,
-            )
-        }
+            frame::DEFAULT_INITIAL_WINDOW_SIZE
+        };
+        (max, max.cast_unsigned() / 3)
     }
 }
 
 impl StreamRef {
     pub(crate) fn new(id: StreamId, remote: bool, con: Connection) -> Self {
+        let window_sz = con.config().window_sz;
         // the configured window applies once the peer acknowledges local settings
         let recv_window = if con.settings_processed() {
-            Window::new(con.config().window_sz)
+            Window::new(window_sz)
         } else {
             Window::new(frame::DEFAULT_INITIAL_WINDOW_SIZE)
         };
@@ -394,6 +427,7 @@ impl StreamRef {
             con,
             recv: Cell::new(HalfState::Idle),
             recv_window: Cell::new(recv_window),
+            max_recv_window: Cell::new(window_sz),
             recv_size: Cell::new(0),
             send: Cell::new(HalfState::Idle),
             send_window: Cell::new(send_window),
@@ -880,11 +914,8 @@ impl StreamRef {
                 .map_err(|()| Error::new(StreamError::WindowOverflowed, self.service()))?,
             cmp::Ordering::Equal => return Ok(None),
         };
-        if let Some(val) = window.update(
-            self.0.recv_size.get(),
-            self.0.con.config().window_sz,
-            self.0.con.config().window_sz_threshold,
-        ) {
+        let (max, threshold) = self.0.recv_window_limits();
+        if let Some(val) = window.update(self.0.recv_size.get(), max, threshold) {
             self.0.recv_window.set(window);
             Ok(Some(val))
         } else {

@@ -17,7 +17,8 @@ pub struct ServiceConfig {
     pub(crate) settings: Settings,
     /// Initial receive window of every stream
     pub(crate) window_sz: i32,
-    pub(crate) window_sz_threshold: WindowSize,
+    /// Size a stream receive window can grow to
+    pub(crate) max_window_sz: i32,
     /// How long a locally reset stream ignores late frames
     pub(crate) reset_duration: Duration,
     /// Maximum number of locally reset streams to remember
@@ -65,7 +66,6 @@ impl ServiceConfig {
     /// Creates a configuration with HTTP/2 defaults.
     pub fn new() -> Self {
         let window_sz = frame::DEFAULT_INITIAL_WINDOW_SIZE;
-        let window_sz_threshold = ((frame::DEFAULT_INITIAL_WINDOW_SIZE as f32) / 3.0) as u32;
         let connection_window_sz = consts::DEFAULT_CONNECTION_WINDOW_SIZE;
         let connection_window_sz_threshold =
             ((consts::DEFAULT_CONNECTION_WINDOW_SIZE as f32) / 4.0) as u32;
@@ -77,7 +77,7 @@ impl ServiceConfig {
 
         ServiceConfig {
             window_sz,
-            window_sz_threshold,
+            max_window_sz: consts::MAX_GROWN_WINDOW_SIZE,
             connection_window_sz,
             connection_window_sz_threshold,
             settings,
@@ -97,7 +97,7 @@ impl ServiceConfig {
 
 impl ServiceConfig {
     #[must_use]
-    /// Sets the initial stream receive window, in octets.
+    /// Sets the stream receive window, in octets.
     ///
     /// The value is advertised with `SETTINGS_INITIAL_WINDOW_SIZE`, see
     /// [flow control](https://www.rfc-editor.org/rfc/rfc9113#section-5.2). A stream window is
@@ -105,7 +105,11 @@ impl ServiceConfig {
     /// for each stream. With 0, the peer cannot send body data once it acknowledges the
     /// settings, and streams with a body stall.
     ///
-    /// The default is 65,535.
+    /// By default a window starts at 65,535 and doubles, up to 1,048,560, while the application
+    /// consumes data as fast as it arrives. The windows of all streams together grow by at most
+    /// half of the connection window, see
+    /// [`set_initial_connection_window_size`](Self::set_initial_connection_window_size). A size
+    /// set with this method, including 65,535, does not grow.
     ///
     /// # Panics
     ///
@@ -114,7 +118,7 @@ impl ServiceConfig {
         assert!((0..=consts::MAX_WINDOW_SIZE).contains(&size));
 
         self.window_sz = size;
-        self.window_sz_threshold = ((size as f32) / 3.0) as u32;
+        self.max_window_sz = size;
         self.settings.set_initial_window_size(Some(size as u32));
         self
     }

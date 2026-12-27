@@ -1,6 +1,8 @@
 use ntex_bytes::{ByteString, Bytes};
 use ntex_util::time::Seconds;
 
+use crate::frame::DEFAULT_INITIAL_WINDOW_SIZE;
+
 pub(crate) const MAX_WINDOW_SIZE: i32 = i32::MAX;
 pub(crate) const DEFAULT_MAX_HEADERS: usize = 96;
 pub(crate) const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 256;
@@ -20,6 +22,9 @@ pub(crate) const MAX_EMPTY_DATA_FRAMES: u8 = 10;
 // window. The oldest one is dropped once it is reached
 pub(crate) const MAX_QUEUED_INTERIM: usize = 16;
 pub(crate) const DEFAULT_CONNECTION_WINDOW_SIZE: i32 = 4_194_304;
+// largest size a stream receive window grows to by doubling, unless the application sets
+// the window size
+pub(crate) const MAX_GROWN_WINDOW_SIZE: i32 = 16 * DEFAULT_INITIAL_WINDOW_SIZE;
 pub(crate) const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: u32 = 48 * 1024;
 pub(crate) const DEFAULT_MAX_COUNTINUATIONS: usize = 5;
 pub(crate) const DEFAULT_CAPACITY_TIMEOUT: Seconds = Seconds(5);

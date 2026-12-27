@@ -63,6 +63,8 @@ pub(crate) struct ConnectionState {
     recv_window: Cell<Window>,
     // received but not yet consumed data
     recv_size: Cell<u32>,
+    // sum of the growth of stream receive windows
+    recv_growth: Cell<i32>,
     // raw id, above `StreamId::MAX` once the last local stream ID is used
     next_stream_id: Cell<u32>,
     streams: RefCell<HashMap<StreamId, StreamRef>>,
@@ -186,6 +188,7 @@ impl Connection {
             send_window: Cell::new(send_window),
             recv_window: Cell::new(recv_window),
             recv_size: Cell::new(0),
+            recv_growth: Cell::new(0),
             streams: RefCell::new(HashMap::default()),
             streams_peak: Cell::new(0),
             blocked: RefCell::new(VecDeque::new()),
@@ -380,6 +383,25 @@ impl Connection {
 
     pub(crate) fn data_consumed(&self, size: u32) {
         self.0.data_consumed(size);
+    }
+
+    /// Reserves `size` for the growth of a stream receive window.
+    ///
+    /// Returns `false` if all windows together would grow by more than half of the
+    /// connection window. The other half is left for the rest of the streams when
+    /// grown streams are no longer read.
+    pub(crate) fn reserve_recv_growth(&self, size: i32) -> bool {
+        let growth = self.0.recv_growth.get() + size;
+        if growth > self.config().connection_window_sz / 2 {
+            return false;
+        }
+        self.0.recv_growth.set(growth);
+        true
+    }
+
+    /// Returns the growth reserved by a stream.
+    pub(crate) fn release_recv_growth(&self, size: i32) {
+        self.0.recv_growth.set(self.0.recv_growth.get() - size);
     }
 
     pub(crate) fn send_window_size(&self) -> WindowSize {
