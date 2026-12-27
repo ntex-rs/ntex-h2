@@ -21,6 +21,7 @@ pub enum MessageKind {
     /// Request or response headers.
     ///
     /// A client stream can receive informational (`1xx`) responses before the final response.
+    /// At most 16 unread ones are kept per stream, the oldest are dropped.
     Headers {
         /// HTTP/2 pseudo-headers.
         pseudo: PseudoHeaders,
@@ -89,6 +90,14 @@ impl Message {
             stream,
             kind: MessageKind::Disconnect(err),
         }
+    }
+
+    /// Whether this is an interim (`1xx`) response.
+    pub(crate) fn is_interim(&self) -> bool {
+        matches!(
+            &self.kind,
+            MessageKind::Headers { pseudo, .. } if pseudo.status.is_some_and(|s| s.is_informational())
+        )
     }
 
     /// Returns the associated stream identifier.

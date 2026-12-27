@@ -34,6 +34,10 @@
   connections, and open the missing ones in the background. Before, requests failed if
   another connection could not be opened
 
+* Keep at most 16 unread interim (`1xx`) responses per client stream and drop the
+  oldest, clients may ignore them (RFC 9110 §15.2). Before, a server could exhaust the
+  client's memory while the response was not read
+
 ## [4.10.1] - 2026-12-24
 
 * Accept frames up to `ServiceConfig::set_max_frame_size()` from the start of the
