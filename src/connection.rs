@@ -107,7 +107,7 @@ pub(crate) struct ConnectionState {
     timer_id: Cell<u64>,
     // last stream opened by the peer
     last_id: Cell<StreamId>,
-    // last stream ID of the sent final graceful `GOAWAY`; later `GOAWAY`
+    // last stream ID of the final graceful or error `GOAWAY`; later `GOAWAY`
     // frames must not increase it (RFC 9113 §6.8)
     go_away_last_id: Cell<Option<StreamId>>,
 
@@ -554,9 +554,11 @@ impl Connection {
     /// acknowledges the `PING` (RFC 9113 §6.8), see `recv_pong()`. The caller
     /// limits this wait with `disconnect_when_ready()`.
     ///
-    /// Must be called once. Does nothing if the final `GOAWAY` is already sent.
+    /// Must be called once. Does nothing if the final `GOAWAY` is already sent
+    /// or due.
     pub(crate) fn start_shutdown(&self) {
         if !self.flags().contains(ConnectionFlags::DISCONNECT_WHEN_READY)
+            && self.0.go_away_last_id.get().is_none()
             && !self.0.io.is_closed()
             && self.check_error().is_ok()
         {
@@ -565,6 +567,14 @@ impl Connection {
             self.encode(frame::GoAway::new(frame::Reason::NO_ERROR).set_last_stream_id(StreamId::MAX));
             self.encode(frame::Ping::new(SHUTDOWN_PING));
         }
+    }
+
+    /// Fixes the last stream ID for `GOAWAY` frames; later streams are refused.
+    ///
+    /// The peer can retry streams above that ID, so they must not be processed
+    /// (RFC 9113 §6.8).
+    pub(crate) fn refuse_new_streams(&self) {
+        self.0.go_away_last_id.set(Some(self.last_stream_id()));
     }
 
     /// Starts graceful disconnect.
@@ -585,9 +595,10 @@ impl Connection {
             && !self.0.io.is_closed()
             && self.check_error().is_ok()
         {
-            let last_id = self.0.last_id.get();
-            self.0.go_away_last_id.set(Some(last_id));
-            self.encode(frame::GoAway::new(frame::Reason::NO_ERROR).set_last_stream_id(last_id));
+            self.refuse_new_streams();
+            self.encode(
+                frame::GoAway::new(frame::Reason::NO_ERROR).set_last_stream_id(self.last_stream_id()),
+            );
         }
         self.set_flags(ConnectionFlags::DISCONNECT_WHEN_READY);
 
@@ -641,11 +652,7 @@ impl Connection {
     /// Checks the stream limit and the same state as
     /// `check_error_with_disconnect()`, without creating an error.
     pub(crate) fn is_ready(&self) -> bool {
-        let err = self.0.error.take();
-        let failed = err.is_some();
-        self.0.error.set(err);
-
-        !failed
+        !self.0.is_failed()
             && self.0.go_away.get().is_none()
             && !self
                 .0
@@ -795,9 +802,17 @@ impl Connection {
 impl ConnectionState {
     /// Returns the last stream initiated by the peer, for `GOAWAY` frames.
     ///
-    /// Streams refused after a graceful `GOAWAY` are not included.
+    /// Streams refused after a graceful or error `GOAWAY` are not included.
     fn last_stream_id(&self) -> StreamId {
         self.go_away_last_id.get().unwrap_or_else(|| self.last_id.get())
+    }
+
+    /// Returns `true` once the connection failed, without cloning the error.
+    fn is_failed(&self) -> bool {
+        let err = self.error.take();
+        let failed = err.is_some();
+        self.error.set(err);
+        failed
     }
 
     /// Decreases the connection receive window by received `DATA`.
@@ -1048,6 +1063,11 @@ impl RecvHalfConnection {
         self.0.last_stream_id()
     }
 
+    /// Returns `true` once the connection failed.
+    pub(crate) fn is_failed(&self) -> bool {
+        self.0.is_failed()
+    }
+
     fn query(&self, id: StreamId) -> Option<StreamRef> {
         self.0.streams.borrow().get(&id).cloned()
     }
@@ -1095,25 +1115,27 @@ impl RecvHalfConnection {
 
         self.0.last_id.set(id);
 
-        // refuse new streams during graceful disconnect. The peer might not
-        // know yet, so refusals do not count toward the reset limit.
-        if self
-            .0
-            .flags
-            .get()
-            .contains(ConnectionFlags::DISCONNECT_WHEN_READY)
+        // refuse new streams during graceful disconnect and once an error
+        // `GOAWAY` is due. The peer might not know yet, so refusals do not
+        // count toward the reset limit.
+        if self.flags().contains(ConnectionFlags::DISCONNECT_WHEN_READY)
+            || self.0.go_away_last_id.get().is_some()
         {
-            self.encode(frame::Reset::new(id, frame::Reason::REFUSED_STREAM));
-            self.retain_reset(id, frm.is_end_stream());
+            self.refuse_stream(id, frm.is_end_stream());
             return Ok(None);
         }
 
-        // exceeding the stream limit is a stream error (RFC 9113 §5.1.2);
-        // refusals count toward the reset limit
+        // exceeding the stream limit is a stream error (RFC 9113 §5.1.2)
         if let Some(max) = self.0.local_config.remote_max_concurrent_streams
             && self.0.active_remote_streams.get() >= max
         {
             log::debug!("{}: refusing {id:?}, max concurrent streams {max}", self.tag());
+            // refusals count toward the reset limit once the peer knows the
+            // stream limit
+            if !self.flags().contains(ConnectionFlags::SETTINGS_PROCESSED) {
+                self.refuse_stream(id, frm.is_end_stream());
+                return Ok(None);
+            }
             self.0.streams_count.set(self.0.streams_count.get() + 1);
             return self.reset_unknown_stream(id, frame::Reason::REFUSED_STREAM, frm.is_end_stream());
         }
@@ -1229,6 +1251,12 @@ impl RecvHalfConnection {
         } else {
             Ok(UntrackedHeaders::Closed)
         }
+    }
+
+    /// Refuses a new stream without counting it toward the reset limit.
+    fn refuse_stream(&self, id: StreamId, end_stream: bool) {
+        self.encode(frame::Reset::new(id, frame::Reason::REFUSED_STREAM));
+        self.retain_reset(id, end_stream);
     }
 
     /// Resets a stream that is not tracked by the connection.
@@ -2941,6 +2969,72 @@ mod tests {
                 go_away.clone().into(),
                 frame::Reset::new(3.into(), Reason::REFUSED_STREAM).into(),
                 go_away.into(),
+            ]
+        );
+    }
+
+    /// STATEMENT: A graceful shutdown does not increase the last stream ID that is fixed for an
+    /// error `GOAWAY` (RFC 9113 §6.8).
+    ///
+    /// HOW:
+    /// - On a server connection with stream 1 open, fix the last stream ID and open stream 3.
+    /// - Start a graceful shutdown and complete it.
+    /// - Verify the output is a `Reason::REFUSED_STREAM` reset for stream 3 and one `GoAway`
+    ///   with last stream ID 1, without a shutdown notice.
+    #[ntex::test]
+    async fn test_shutdown_keeps_error_last_stream_id() {
+        let (wire, peer) = ntex::io::testing::IoTest::create();
+        peer.remote_buffer_cap(1_000_000);
+        let cfg = SharedCfg::new("SRV")
+            .add(
+                ServiceConfig::new()
+                    .set_ping_timeout(Seconds::ZERO)
+                    .set_settings_timeout(Seconds::ZERO),
+            )
+            .build();
+        let io = Io::new(wire, cfg.clone());
+        let con = super::Connection::new(
+            true,
+            io.get_ref(),
+            Codec::default(),
+            cfg.get(),
+            false,
+            false,
+            ntex::channel::pool::new(),
+        );
+        let recv = con.recv_half();
+        let codec = Codec::default();
+        let headers = |id| {
+            frame::Headers::new(
+                id,
+                frame::PseudoHeaders {
+                    method: Some(Method::GET),
+                    scheme: Some("http".into()),
+                    path: Some("/".into()),
+                    ..Default::default()
+                },
+                HeaderMap::new(),
+                true,
+            )
+        };
+        io.flush(true).await.unwrap();
+        let _ = client_frames(&peer, &codec);
+
+        let first = frame::StreamId::CLIENT;
+        let _stream = recv.recv_headers(headers(first)).unwrap().unwrap();
+        con.refuse_new_streams();
+        assert!(recv.recv_headers(headers(3.into())).unwrap().is_none());
+        con.start_shutdown();
+        con.disconnect_when_ready();
+
+        io.flush(true).await.unwrap();
+        assert_eq!(
+            client_frames(&peer, &codec),
+            [
+                frame::Reset::new(3.into(), Reason::REFUSED_STREAM).into(),
+                frame::GoAway::new(Reason::NO_ERROR)
+                    .set_last_stream_id(first)
+                    .into(),
             ]
         );
     }

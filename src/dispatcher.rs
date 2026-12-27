@@ -383,6 +383,10 @@ where
             }
             DispatchItem::Control(_) => return Either::Right(Either::Left(future::ready(Ok(None)))),
         };
+        // frames that are already buffered have no effect once the connection failed
+        if self.connection.is_failed() {
+            return Either::Right(Either::Left(future::ready(Ok(None))));
+        }
         if let Err(err) = self.connection.frame_received(&frame) {
             return self.handle_message(Err(Either::Left(err)));
         }
@@ -534,6 +538,8 @@ where
         }
         _ => (),
     }
+    // buffered requests are handled until the connection is closed
+    inner.connection.refuse_new_streams();
 
     let fut = if inner.can_disconnect()
         && let Some(ctl) = &inner.control

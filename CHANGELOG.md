@@ -55,6 +55,14 @@
   trip, or after two seconds if the client does not answer. Before, requests sent up to
   a round trip before the shutdown could fail
 
+* Do not process requests received after a connection or publish service error
+  (RFC 9113 §6.8). Before, handlers could run for streams above the last ID of the sent
+  `GOAWAY`, so a client that retried these requests ran them more than once
+
+* Do not count refused streams toward the rapid-reset limit until the client has
+  acknowledged `SETTINGS`, because it does not know the stream limit yet. Before, a burst
+  of requests on a new connection could close it with `ENHANCE_YOUR_CALM`
+
 ## [4.10.1] - 2026-12-24
 
 * Accept frames up to `ServiceConfig::set_max_frame_size()` from the start of the
