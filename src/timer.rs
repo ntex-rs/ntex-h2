@@ -58,6 +58,7 @@ struct InnerMut {
 
 struct ConnectionTimer {
     con: Weak<ConnectionState>,
+    settings_timeout: u32,
     ping_timeout: u32,
     settings: Option<u32>,
     ping: Option<u32>,
@@ -175,6 +176,7 @@ pub(crate) fn register_connection(con: Weak<ConnectionState>, settings: Seconds,
         let deadline = |timeout: Seconds| timeout.non_zero().then(|| current + u32::from(timeout.0));
         let entry = ConnectionTimer {
             con,
+            settings_timeout: u32::from(settings.0),
             ping_timeout: u32::from(ping.0),
             settings: deadline(settings),
             ping: deadline(ping),
@@ -289,16 +291,20 @@ impl Inner {
         }
     }
 
-    /// Schedules the next keep-alive ping or drops the finished connection entry.
-    fn reschedule(&self, id: u64, current: u32, ping: bool) {
+    /// Schedules expired deadlines again or drops the finished connection entry.
+    fn reschedule(&self, id: u64, current: u32, settings: bool, ping: bool) {
         let mut inner = self.storage.borrow_mut();
         if let Some(entry) = inner.connections.get_mut(&id) {
-            if ping {
-                let hnd = current + entry.ping_timeout;
-                entry.ping = Some(hnd);
-                inner.add_deadline(id, hnd);
-            } else if entry.is_empty() {
+            let settings = settings.then_some(current + entry.settings_timeout);
+            let ping = ping.then_some(current + entry.ping_timeout);
+            entry.settings = settings.or(entry.settings);
+            entry.ping = ping.or(entry.ping);
+            if entry.is_empty() {
                 inner.connections.remove(&id);
+                return;
+            }
+            for hnd in [settings, ping].into_iter().flatten() {
+                inner.add_deadline(id, hnd);
             }
         }
     }
@@ -323,9 +329,9 @@ async fn driver() {
             io.capacity_timeout();
         }
         for (id, con, settings, ping) in connections.drain(..) {
-            let ping = Connection::timer_expired(&con, settings, ping);
+            let (settings, ping) = Connection::timer_expired(&con, settings, ping);
             drop(con);
-            TIMER.with(|timer| timer.reschedule(id, current, ping));
+            TIMER.with(|timer| timer.reschedule(id, current, settings, ping));
         }
 
         if current.is_multiple_of(SHRINK_TICKS) {

@@ -44,6 +44,14 @@ bitflags::bitflags! {
         const RECV_PONG               = 0b1000_0000;
         /// The peer's first `SETTINGS` frame is received.
         const REMOTE_SETTINGS         = 0b0001_0000_0000;
+        /// A frame was received since the last keep-alive check.
+        const RECV_FRAME              = 0b0010_0000_0000;
+        /// Output waited for the transport at the last keep-alive check.
+        const WRITE_BLOCKED           = 0b0100_0000_0000;
+        /// The services are not ready, so frames are not read.
+        const READ_PAUSED             = 0b1000_0000_0000;
+        /// A read pause ended since the last deadline.
+        const READ_RESUMED            = 0b0001_0000_0000_0000;
     }
 }
 
@@ -81,6 +89,8 @@ pub(crate) struct ConnectionState {
     pings_count: Cell<u16>,
     // payload of the last keep-alive ping
     ping_payload: Cell<[u8; 8]>,
+    // written output at the last keep-alive check
+    write_total: Cell<u64>,
     // shared timer registration of settings and keep-alive deadlines
     timer_id: Cell<u64>,
     // last stream opened by the peer
@@ -186,6 +196,7 @@ impl Connection {
             empty_data: Cell::new(0),
             pings_count: Cell::new(0),
             ping_payload: Cell::new([0; 8]),
+            write_total: Cell::new(0),
             timer_id: Cell::new(0),
             last_id: Cell::new(StreamId::CON),
             go_away_last_id: Cell::new(None),
@@ -1234,8 +1245,12 @@ impl RecvHalfConnection {
         }
     }
 
+    /// Records a received frame for the keep-alive check.
+    ///
     /// Checks that the peer's first frame is a non-ack `SETTINGS` (RFC 9113 §3.4).
-    pub(crate) fn check_first_frame(&self, frame: &frame::Frame) -> Result<(), Error<ConnectionError>> {
+    pub(crate) fn frame_received(&self, frame: &frame::Frame) -> Result<(), Error<ConnectionError>> {
+        self.set_flags(ConnectionFlags::RECV_FRAME);
+
         if self.flags().contains(ConnectionFlags::REMOTE_SETTINGS)
             || matches!(frame, frame::Frame::Settings(s) if !s.is_ack())
         {
@@ -1260,7 +1275,11 @@ impl RecvHalfConnection {
                     self.service(),
                 )));
             }
-            self.set_flags(ConnectionFlags::SETTINGS_PROCESSED);
+            let mut flags = self.flags();
+            flags.insert(ConnectionFlags::SETTINGS_PROCESSED);
+            // the timeout is not reported if the acknowledgment is handled first
+            flags.remove(ConnectionFlags::SETTINGS_TIMEOUT);
+            self.0.flags.set(flags);
             timer::settings_acked(self.0.timer_id.get());
 
             // the local `SETTINGS_INITIAL_WINDOW_SIZE` applies once acknowledged
@@ -1612,28 +1631,66 @@ impl fmt::Debug for Connection {
 impl Connection {
     /// Handles expired shared timer deadlines.
     ///
-    /// Returns `true` if the next keep-alive ping must be scheduled.
-    pub(crate) fn timer_expired(state: &Weak<ConnectionState>, settings: bool, ping: bool) -> bool {
+    /// Returns the `(settings, ping)` deadlines to schedule again. They run until
+    /// the connection fails, because the dispatcher can miss a timeout notification.
+    pub(crate) fn timer_expired(
+        state: &Weak<ConnectionState>,
+        settings: bool,
+        ping: bool,
+    ) -> (bool, bool) {
         let Some(con) = state.upgrade().map(Connection) else {
-            return false;
+            return (false, false);
         };
-        if settings && !con.is_closed() && !con.settings_processed() {
+        if con.is_closed() || con.check_error().is_err() {
+            log::trace!("{}: connection is closed, stopping timers", con.tag());
+            return (false, false);
+        }
+        let settings = settings && !con.settings_processed();
+
+        // An acknowledgment can wait in the transport while frames are not read.
+        // It is received by the next deadline once reading resumes.
+        let paused = con
+            .flags()
+            .intersects(ConnectionFlags::READ_PAUSED | ConnectionFlags::READ_RESUMED);
+        con.unset_flags(ConnectionFlags::READ_RESUMED);
+
+        if settings && !paused {
             con.set_flags(ConnectionFlags::SETTINGS_TIMEOUT);
             con.0.io.notify_timeout();
         }
-        ping && con.keepalive()
+        if ping {
+            con.keepalive(paused);
+        }
+        (settings && !con.settings_processed(), ping)
     }
 
     /// Sends the next keep-alive ping, or notifies an I/O timeout if the
-    /// previous ping is not acknowledged.
-    fn keepalive(&self) -> bool {
-        if self.is_closed() || self.flags().contains(ConnectionFlags::SETTINGS_TIMEOUT) {
-            log::trace!("{}: connection is closed, stopping keep-alive timer", self.tag());
-            return false;
+    /// previous ping is not acknowledged and the peer is silent.
+    ///
+    /// A ping waits behind queued output, so a slow reader can take several
+    /// intervals to acknowledge it. The peer is not silent if since the last
+    /// check it sent a frame or took a part of the waiting output.
+    fn keepalive(&self, paused: bool) {
+        let mut flags = self.flags();
+        if flags.contains(ConnectionFlags::SETTINGS_TIMEOUT) {
+            return;
         }
-        if !self.flags().contains(ConnectionFlags::RECV_PONG) {
-            self.0.io.notify_timeout();
-            return false;
+
+        let written = self.0.io.write_total();
+        let blocked = self.0.io.is_write_blocked();
+        let progress = self.0.write_total.replace(written) != written
+            && (blocked || flags.contains(ConnectionFlags::WRITE_BLOCKED));
+        let silent = !paused && !progress && !flags.contains(ConnectionFlags::RECV_FRAME);
+
+        flags.remove(ConnectionFlags::RECV_FRAME);
+        flags.set(ConnectionFlags::WRITE_BLOCKED, blocked);
+        self.0.flags.set(flags);
+
+        if !flags.contains(ConnectionFlags::RECV_PONG) {
+            if silent {
+                self.0.io.notify_timeout();
+            }
+            return;
         }
 
         let payload = u64::from_be_bytes(self.0.ping_payload.get())
@@ -1643,7 +1700,26 @@ impl Connection {
         self.0.ping_payload.set(payload);
         self.encode(frame::Ping::new(payload));
         self.0.pings_count.set(self.0.pings_count.get().saturating_add(1));
-        true
+    }
+
+    /// Suspends the settings and keep-alive timeouts until the guard is dropped.
+    ///
+    /// The dispatcher does not read frames while the services are not ready.
+    pub(crate) fn pause_read(&self) -> ReadPause<'_> {
+        self.set_flags(ConnectionFlags::READ_PAUSED);
+        ReadPause(self)
+    }
+}
+
+/// Read pause guard, see [`Connection::pause_read`].
+pub(crate) struct ReadPause<'a>(&'a Connection);
+
+impl Drop for ReadPause<'_> {
+    fn drop(&mut self) {
+        let mut flags = self.0.flags();
+        flags.remove(ConnectionFlags::READ_PAUSED);
+        flags.insert(ConnectionFlags::READ_RESUMED);
+        self.0.0.flags.set(flags);
     }
 }
 
@@ -1912,9 +1988,9 @@ mod tests {
     /// HOW:
     /// - Start the counter near its maximum and expire the keep-alive deadline through
     ///   `Connection::timer_expired` three times, acknowledging only the first two pings.
-    /// - Check each ping payload, the saturated counter, and that the next ping is scheduled.
+    /// - Check each ping payload, the saturated counter, and that the deadline is scheduled again.
     /// - Expire the deadline again with the final ping unacknowledged and verify no ping is
-    ///   scheduled, the I/O reports a timeout, and the counter remains saturated.
+    ///   sent, the I/O reports a timeout, and the counter remains saturated.
     #[ntex::test]
     async fn test_ping_counter_saturates() {
         use std::task::{Context, Poll, Waker};
@@ -1946,7 +2022,10 @@ mod tests {
         let weak = super::Rc::downgrade(&con.0);
         for (counter, count) in [(1_u64, u16::MAX - 1), (2, u16::MAX), (3, u16::MAX)] {
             let payload = counter.to_be_bytes();
-            assert!(super::Connection::timer_expired(&weak, false, true));
+            assert_eq!(
+                super::Connection::timer_expired(&weak, false, true),
+                (false, true)
+            );
             assert_eq!(con.0.ping_payload.get(), payload);
             assert_eq!(con.pings_count(), count);
             io.flush(true).await.unwrap();
@@ -1962,25 +2041,108 @@ mod tests {
         }
 
         // The unacknowledged ping must still time out after the statistic saturates.
-        assert!(!super::Connection::timer_expired(&weak, false, true));
+        assert_eq!(
+            super::Connection::timer_expired(&weak, false, true),
+            (false, true)
+        );
         assert!(matches!(
             io.poll_status_update(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(ntex::io::IoStatusUpdate::Timeout)
         ));
+        io.flush(true).await.unwrap();
+        assert_eq!(client_frames(&peer, &codec), [] as [frame::Frame; 0]);
         assert_eq!(con.pings_count(), u16::MAX);
     }
 
-    /// STATEMENT: The keep-alive timer stops without sending a ping once the settings
-    /// acknowledgment timed out, the connection is closed, or the connection is dropped.
+    /// STATEMENT: An unanswered keep-alive ping or local `SETTINGS` times out only if frames are
+    /// read, and a ping only if none is received. The timeout is reported until the connection
+    /// is closed.
+    ///
+    /// HOW:
+    /// - Create a client connection whose settings are not acknowledged, and send a ping by
+    ///   expiring the ping deadline through `Connection::timer_expired`.
+    /// - Expire the ping deadline after a received frame, then both deadlines while a
+    ///   `pause_read` guard is held and once more after it is dropped, and verify each call
+    ///   schedules them again without an I/O timeout.
+    /// - Expire the ping deadline twice more and verify both calls report an I/O timeout.
+    /// - Expire the settings deadline and verify it reports a timeout too and sets
+    ///   `SETTINGS_TIMEOUT`, and only one ping is sent in total.
+    /// - Receive the settings acknowledgment and verify it clears `SETTINGS_TIMEOUT`.
+    #[ntex::test]
+    async fn test_timeouts_while_peer_is_alive() {
+        use std::task::{Context, Poll, Waker};
+
+        let (wire, peer) = ntex::io::testing::IoTest::create();
+        peer.remote_buffer_cap(1024 * 1024);
+        let cfg = SharedCfg::new("CLI")
+            .add(
+                ServiceConfig::new()
+                    .set_ping_timeout(Seconds::ZERO)
+                    .set_settings_timeout(Seconds::ZERO),
+            )
+            .build();
+        let io = Io::new(wire, cfg.clone());
+        let codec = Codec::default();
+        let con = super::Connection::new(
+            false,
+            io.get_ref(),
+            codec.clone(),
+            cfg.get(),
+            false,
+            false,
+            ntex::channel::pool::new(),
+        );
+        let weak = super::Rc::downgrade(&con.0);
+        let expire = |settings, ping| {
+            assert_eq!(
+                super::Connection::timer_expired(&weak, settings, ping),
+                (settings, ping)
+            );
+            matches!(
+                io.poll_status_update(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(ntex::io::IoStatusUpdate::Timeout)
+            )
+        };
+        assert!(!expire(false, true));
+
+        con.recv_half()
+            .frame_received(&frame::Settings::default().into())
+            .unwrap();
+        assert!(!expire(false, true));
+
+        let pause = con.pause_read();
+        assert!(!expire(true, true));
+        assert!(!expire(true, true));
+        drop(pause);
+        assert!(!expire(true, true));
+
+        assert!(expire(false, true));
+        assert!(expire(false, true));
+        assert!(!con.flags().contains(super::ConnectionFlags::SETTINGS_TIMEOUT));
+        assert!(expire(true, false));
+        assert!(con.flags().contains(super::ConnectionFlags::SETTINGS_TIMEOUT));
+
+        io.flush(true).await.unwrap();
+        let frames = client_frames(&peer, &codec);
+        let pings = frames.iter().filter(|frm| matches!(frm, frame::Frame::Ping(_)));
+        assert_eq!(pings.count(), 1, "{frames:?}");
+
+        con.recv_half().recv_settings(frame::Settings::ack()).unwrap();
+        assert!(!con.flags().contains(super::ConnectionFlags::SETTINGS_TIMEOUT));
+    }
+
+    /// STATEMENT: No keep-alive ping is sent once the settings acknowledgment timed out, and both
+    /// deadlines stop once the connection is closed or dropped.
     ///
     /// HOW:
     /// - Create a client connection whose local settings are not acknowledged and expire
     ///   both deadlines through `Connection::timer_expired`.
-    /// - Verify the call returns `false`, sets the settings timeout, and writes no `Ping`.
-    /// - Create a second connection, close its io and wait until it is stopped, expire only
-    ///   the ping deadline, and verify it returns `false`, writes no `Ping`, and leaves the
-    ///   ping count at zero.
-    /// - Drop the second connection and verify the ping deadline returns `false`.
+    /// - Verify the call sets the settings timeout, schedules both deadlines again, and writes
+    ///   no `Ping`.
+    /// - Create a second connection, close its io and wait until it is stopped, expire both
+    ///   deadlines, and verify none is scheduled again, no `Ping` is written, and the ping
+    ///   count stays zero.
+    /// - Drop the second connection and verify no deadline is scheduled again.
     #[ntex::test]
     async fn test_keepalive_stops_on_settings_timeout_or_close() {
         let new = || {
@@ -2011,7 +2173,7 @@ mod tests {
         io.flush(true).await.unwrap();
         let _ = client_frames(&peer, &codec);
         let weak = super::Rc::downgrade(&con.0);
-        assert!(!super::Connection::timer_expired(&weak, true, true));
+        assert_eq!(super::Connection::timer_expired(&weak, true, true), (true, true));
         assert!(con.flags().contains(super::ConnectionFlags::SETTINGS_TIMEOUT));
         io.flush(true).await.unwrap();
         assert_eq!(client_frames(&peer, &codec), [] as [frame::Frame; 0]);
@@ -2023,12 +2185,18 @@ mod tests {
         sleep(Millis(50)).await;
         assert!(con.is_closed());
         let weak = super::Rc::downgrade(&con.0);
-        assert!(!super::Connection::timer_expired(&weak, false, true));
+        assert_eq!(
+            super::Connection::timer_expired(&weak, true, true),
+            (false, false)
+        );
         assert_eq!(client_frames(&peer, &codec), [] as [frame::Frame; 0]);
         assert_eq!(con.pings_count(), 0);
 
         drop(con);
-        assert!(!super::Connection::timer_expired(&weak, false, true));
+        assert_eq!(
+            super::Connection::timer_expired(&weak, true, true),
+            (false, false)
+        );
     }
 
     /// STATEMENT: Connection deadlines leave the shared timer once they are no longer needed.
@@ -2087,13 +2255,15 @@ mod tests {
         assert_eq!(crate::timer::connection_deadlines(id), None);
     }
 
-    /// STATEMENT: The shared timer fires a missed settings acknowledgment deadline and stops
-    /// once no deadlines remain.
+    /// STATEMENT: The shared timer repeats a missed settings acknowledgment deadline until the
+    /// connection is closed, and stops once no deadlines remain.
     ///
     /// HOW:
     /// - Create a connection with a one-second settings timeout and keep-alive disabled.
-    /// - Wait past the deadline and verify the `SETTINGS_TIMEOUT` flag and an I/O timeout.
-    /// - Verify the connection entry is removed and the shared timer driver stopped.
+    /// - Wait past the deadline twice, and verify the `SETTINGS_TIMEOUT` flag, an I/O timeout,
+    ///   and that the settings deadline is still registered each time.
+    /// - Close the I/O, wait for the next deadline, and verify the connection entry is removed
+    ///   and the shared timer driver stopped.
     #[ntex::test]
     async fn test_settings_deadline_fires() {
         use std::task::{Context, Poll, Waker};
@@ -2118,12 +2288,18 @@ mod tests {
         );
         let id = con.0.timer_id.get();
 
+        for _ in 0..2 {
+            sleep(Millis(2_500)).await;
+            assert!(con.flags().contains(super::ConnectionFlags::SETTINGS_TIMEOUT));
+            assert!(matches!(
+                io.poll_status_update(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(ntex::io::IoStatusUpdate::Timeout)
+            ));
+            assert_eq!(crate::timer::connection_deadlines(id), Some((true, false)));
+        }
+
+        io.close();
         sleep(Millis(2_500)).await;
-        assert!(con.flags().contains(super::ConnectionFlags::SETTINGS_TIMEOUT));
-        assert!(matches!(
-            io.poll_status_update(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(ntex::io::IoStatusUpdate::Timeout)
-        ));
         assert_eq!(crate::timer::connection_deadlines(id), None);
         assert!(!crate::timer::is_running());
     }
@@ -3479,8 +3655,8 @@ mod tests {
     /// the connection.
     ///
     /// HOW:
-    /// - Trigger `ServiceConfig::shutdown` from an open request and verify a `GoAway` with
-    ///   `Reason::NO_ERROR` names that stream.
+    /// - Trigger `ServiceConfig::shutdown` from an open request, acknowledge the server settings,
+    ///   and verify a `GoAway` with `Reason::NO_ERROR` names that stream.
     /// - Open 32 later streams, verify each receives `Reason::REFUSED_STREAM`, and send late
     ///   data for each refused stream.
     /// - Open a stream with `END_STREAM`, verify it is refused, and verify later data on it
@@ -3535,6 +3711,9 @@ mod tests {
         let mut id = frame::StreamId::CLIENT;
         let hdrs = frame::Headers::new(id, pseudo.clone(), HeaderMap::new(), false);
         io.send(hdrs.into(), &codec).await.unwrap();
+        // the connection notices the shutdown once it is woken
+        sleep(Millis(100)).await;
+        io.send(frame::Settings::ack().into(), &codec).await.unwrap();
 
         // shutdown is announced, the open stream is processed
         let frm = goaway(io.recv(&codec).await.unwrap().unwrap());

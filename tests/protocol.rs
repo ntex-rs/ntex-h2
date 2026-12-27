@@ -1,8 +1,10 @@
 //! Connection level protocol handling over an in-memory transport.
+use std::cell::Cell;
+
 use ntex::channel::{mpsc, oneshot};
 use ntex::http::{HeaderMap, Method, StatusCode};
 use ntex::io::{Io, IoConfig, testing::IoTest};
-use ntex::service::cfg::SharedCfg;
+use ntex::service::{cfg::SharedCfg, fn_factory};
 use ntex::time::{Millis, Seconds, sleep, timeout};
 use ntex::util::{Bytes, BytesMut};
 use ntex_codec::Decoder;
@@ -140,7 +142,8 @@ impl Peer {
 /// Starts a server, the peer is handshaken already.
 ///
 /// The control service reports events, `over` replaces the GOAWAY reason
-/// for errors. Requests for `/hold` are passed to the peer unanswered.
+/// for errors. Requests for `/hold` are passed to the peer unanswered, the
+/// handler of `/hang` never completes.
 async fn start(cfg: SharedCfg, over: Option<Reason>) -> Peer {
     let peer = connect(cfg, over);
     peer.write(PREFACE);
@@ -188,6 +191,7 @@ fn connect(cfg: SharedCfg, over: Option<Reason>) -> Peer {
                     let _ = held_tx.send(msg.stream().clone());
                     Ok(())
                 }
+                Some("/hang") => std::future::pending().await,
                 _ => {
                     msg.stream()
                         .send_response(StatusCode::OK, HeaderMap::new(), true)
@@ -732,65 +736,120 @@ async fn first_frame_must_be_settings() {
 }
 
 /// STATEMENT: A peer that does not acknowledge the server settings in time is disconnected with
-/// `SETTINGS_TIMEOUT`.
+/// `SETTINGS_TIMEOUT`, also while a handler runs.
 ///
 /// HOW:
-/// - Configure a one-second settings timeout, send the preface and client `Settings` without
-///   acknowledging the server settings, and open stream 1 without `END_STREAM`.
+/// - For a handler that completes and one that does not, configure a one-second settings
+///   timeout, send the preface and client `Settings` without acknowledging the server settings,
+///   and open stream 1 without `END_STREAM`.
 /// - Assert `GoAway` has `Reason::SETTINGS_TIMEOUT` and last stream ID 1.
 /// - Assert the control event contains `SettingsTimeout`, the stream 1 `Disconnect` and the
 ///   response sent from its handler both report `SettingsTimeout`, and the server stops.
 #[ntex::test]
 async fn settings_ack_timeout() {
-    let cfg = SharedCfg::new("SRV")
-        .add(ServiceConfig::new().set_settings_timeout(Seconds(1)))
-        .build();
-    let peer = connect(cfg, None);
-    peer.write(PREFACE);
-    peer.send(frame::Settings::default()).await;
-    peer.send(request(1, "/open", false)).await;
+    for path in ["/open", "/hang"] {
+        let cfg = SharedCfg::new("SRV")
+            .add(ServiceConfig::new().set_settings_timeout(Seconds(1)))
+            .build();
+        let peer = connect(cfg, None);
+        peer.write(PREFACE);
+        peer.send(frame::Settings::default()).await;
+        peer.send(request(1, path, false)).await;
 
-    let frm = peer.goaway().await;
-    assert_eq!(frm.reason(), Reason::SETTINGS_TIMEOUT);
-    assert_eq!(frm.last_stream_id(), 1);
-    let ev = peer.event().await;
-    assert!(ev.contains("SettingsTimeout"), "{ev}");
-    // the `Disconnect` error and the failed response both report it
-    let dis = peer.disconnected().await;
-    assert_eq!(dis.matches("SettingsTimeout").count(), 2, "{dis}");
-    peer.stopped().await;
+        let frm = peer.goaway().await;
+        assert_eq!(frm.reason(), Reason::SETTINGS_TIMEOUT);
+        assert_eq!(frm.last_stream_id(), 1);
+        let ev = peer.event().await;
+        assert!(ev.contains("SettingsTimeout"), "{ev}");
+        // the `Disconnect` error and the failed response both report it
+        let dis = peer.disconnected().await;
+        assert_eq!(dis.matches("SettingsTimeout").count(), 2, "{dis}");
+        peer.stopped().await;
+    }
 }
 
 /// STATEMENT: A peer that does not answer a keep-alive `Ping` is disconnected after the ping
-/// timeout.
+/// timeout, also while a handler runs.
 ///
 /// HOW:
-/// - Configure a one-second ping timeout and open stream 1 without `END_STREAM`.
+/// - For a handler that completes and one that does not, configure a one-second ping timeout
+///   and open stream 1 without `END_STREAM`.
 /// - Assert the server sends a keep-alive `Ping` that is not an ack, and do not answer it.
 /// - Assert `GoAway` has `Reason::NO_ERROR` and last stream ID 1, the control event contains
 ///   `KeepaliveTimeout`, the stream 1 `Disconnect` and the response sent from its handler both
 ///   report `KeepaliveTimeout`, and the server stops.
 #[ntex::test]
 async fn keepalive_ping_timeout() {
-    let cfg = SharedCfg::new("SRV")
-        .add(ServiceConfig::new().set_ping_timeout(Seconds(1)))
-        .build();
-    let peer = start(cfg, None).await;
-    peer.send(request(1, "/open", false)).await;
+    for path in ["/open", "/hang"] {
+        let cfg = SharedCfg::new("SRV")
+            .add(ServiceConfig::new().set_ping_timeout(Seconds(1)))
+            .build();
+        let peer = start(cfg, None).await;
+        peer.send(request(1, path, false)).await;
 
-    match peer.recv().await {
-        Some(Frame::Ping(ping)) => assert!(!ping.is_ack()),
-        frm => panic!("expected PING: {frm:?}"),
+        match peer.recv().await {
+            Some(Frame::Ping(ping)) => assert!(!ping.is_ack()),
+            frm => panic!("expected PING: {frm:?}"),
+        }
+        let frm = peer.goaway().await;
+        assert_eq!(frm.reason(), Reason::NO_ERROR);
+        assert_eq!(frm.last_stream_id(), 1);
+        let ev = peer.event().await;
+        assert!(ev.contains("KeepaliveTimeout"), "{ev}");
+        // the `Disconnect` error and the failed response both report it
+        let dis = peer.disconnected().await;
+        assert_eq!(dis.matches("KeepaliveTimeout").count(), 2, "{dis}");
+        peer.stopped().await;
     }
-    let frm = peer.goaway().await;
-    assert_eq!(frm.reason(), Reason::NO_ERROR);
-    assert_eq!(frm.last_stream_id(), 1);
-    let ev = peer.event().await;
-    assert!(ev.contains("KeepaliveTimeout"), "{ev}");
-    // the `Disconnect` error and the failed response both report it
-    let dis = peer.disconnected().await;
-    assert_eq!(dis.matches("KeepaliveTimeout").count(), 2, "{dis}");
-    peer.stopped().await;
+}
+
+/// STATEMENT: A peer that reads slowly is not disconnected while a keep-alive `Ping` waits
+/// behind queued output, and a peer that stops reading is.
+///
+/// HOW:
+/// - Configure a one-second ping timeout, request a 40,000-byte body, and let the peer take
+///   1,000 bytes every 100 ms, either to the end or for the first two seconds only.
+/// - In the first case, assert the peer receives the whole body with no keep-alive `Ping`
+///   answered before its end, answers one, and a peer ping still succeeds without a control
+///   event.
+/// - In the second case, assert the control event contains `KeepaliveTimeout`.
+#[ntex::test]
+async fn keepalive_slow_reader() {
+    for stops in [false, true] {
+        let cfg = SharedCfg::new("SRV")
+            .add(ServiceConfig::new().set_ping_timeout(Seconds(1)))
+            .build();
+        let peer = start(cfg, None).await;
+        peer.ping().await;
+        peer.peer.remote_buffer_cap(0);
+        peer.send(request(1, "/big", true)).await;
+
+        for _ in 0..if stops { 20 } else { 40 } {
+            sleep(Millis(100)).await;
+            peer.peer.remote_buffer_cap(1_000);
+        }
+        if stops {
+            assert!(peer.event().await.contains("KeepaliveTimeout"));
+            continue;
+        }
+        peer.peer.remote_buffer_cap(1024 * 1024);
+
+        let mut size = 0;
+        loop {
+            match peer.recv().await {
+                Some(Frame::Headers(_)) => {}
+                Some(Frame::Data(frm)) => size += frm.payload().len(),
+                Some(Frame::Ping(ping)) => {
+                    peer.send(frame::Ping::pong(ping.into_payload())).await;
+                    break;
+                }
+                frm => panic!("unexpected frame: {frm:?}"),
+            }
+        }
+        assert_eq!(size, 40_000);
+        peer.ping().await;
+        assert!(timeout(Millis(100), peer.events.recv()).await.is_err());
+    }
 }
 
 /// STATEMENT: Acknowledged keep-alive pings keep the connection open past the ping timeout.
@@ -1407,4 +1466,77 @@ async fn control_not_ready() {
         matches!(res, Err(server::ServerError::Service("control not ready"))),
         "{res:?}"
     );
+}
+
+/// Is ready 2.5 seconds after the first check.
+struct SlowStart(Cell<bool>);
+
+impl ntex::service::Service<(), Message> for SlowStart {
+    type Res = ();
+    type Error = &'static str;
+
+    async fn ready(&self, _: ntex::service::Ctx<'_, Self, ()>) -> Result<(), Self::Error> {
+        if !self.0.get() {
+            sleep(Millis(2_500)).await;
+            self.0.set(true);
+        }
+        Ok(())
+    }
+
+    async fn call(&self, _: Message, _: ntex::service::Ctx<'_, Self, ()>) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+/// STATEMENT: A `Settings` acknowledgment and a keep-alive `Ping` ack that wait in the transport
+/// while the publish service is not ready do not time out.
+///
+/// HOW:
+/// - Set one-second ping and settings timeouts, and start a server with `SlowStart`.
+/// - Send the preface, the client settings and the settings acknowledgment, and answer the
+///   first keep-alive `Ping`.
+/// - Assert a peer ping sent before the service is ready is acknowledged without a `GoAway`.
+#[ntex::test]
+async fn timeouts_while_service_not_ready() {
+    let (cli, srv) = IoTest::create();
+    cli.remote_buffer_cap(1024 * 1024);
+    srv.remote_buffer_cap(1024 * 1024);
+
+    let cfg = SharedCfg::new("SRV")
+        .add(
+            ServiceConfig::new()
+                .set_ping_timeout(Seconds(1))
+                .set_settings_timeout(Seconds(1)),
+        )
+        .build();
+    ntex::rt::spawn(async move {
+        let publish = fn_factory(async |_: &()| Ok::<_, std::io::Error>(SlowStart(Cell::new(false))));
+        let _ = server::Server::new(publish).run(Io::new(srv, cfg)).await;
+    });
+
+    let io = Io::new(cli, SharedCfg::default());
+    let codec = Codec::default();
+    let _ = io.with_write_src(|dst| dst.extend_from_slice(PREFACE));
+    io.send(frame::Settings::default().into(), &codec).await.unwrap();
+    io.send(frame::Settings::ack().into(), &codec).await.unwrap();
+
+    let ping = async |ack| {
+        timeout(Millis(3_000), async {
+            loop {
+                match io.recv(&codec).await.unwrap().unwrap() {
+                    Frame::Ping(ping) if ping.is_ack() == ack => break ping.into_payload(),
+                    Frame::Settings(_) | Frame::WindowUpdate(_) => {}
+                    frm => panic!("expected PING: {frm:?}"),
+                }
+            }
+        })
+        .await
+        .expect("no PING")
+    };
+    let payload = ping(false).await;
+    io.send(frame::Ping::pong(payload).into(), &codec).await.unwrap();
+    io.send(frame::Ping::new(*b"pingpong").into(), &codec)
+        .await
+        .unwrap();
+    assert_eq!(ping(true).await, *b"pingpong");
 }

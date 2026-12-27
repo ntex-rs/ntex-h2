@@ -304,6 +304,10 @@ impl ServiceConfig {
     /// and the open streams fail with
     /// [`ConnectionError::KeepaliveTimeout`](crate::ConnectionError::KeepaliveTimeout).
     ///
+    /// A `PING` waits behind queued output, so a slow peer can take longer to answer it. The
+    /// connection stays open if during the interval the peer sent any frame or read a part of
+    /// the queued output, or if frames were not read because a service is not ready.
+    ///
     /// A zero duration disables keep-alive pings. The default is 10 seconds.
     pub fn set_ping_timeout(mut self, timeout: Seconds) -> Self {
         self.ping_timeout = timeout;
@@ -317,6 +321,7 @@ impl ServiceConfig {
     /// connection is closed with `SETTINGS_TIMEOUT` (RFC 9113 §6.5.3) and the
     /// open streams fail with
     /// [`ConnectionError::SettingsTimeout`](crate::ConnectionError::SettingsTimeout).
+    /// The timeout is extended while frames are not read because a service is not ready.
     ///
     /// A zero duration disables the timeout. The default is 5 seconds.
     pub fn set_settings_timeout(mut self, timeout: Seconds) -> Self {
