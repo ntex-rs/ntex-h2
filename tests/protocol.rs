@@ -13,7 +13,7 @@ use ntex_h2::control::Reason as CtlReason;
 use ntex_h2::frame::{self, Frame, Reason, StreamId};
 use ntex_h2::{
     Codec, Control, ControlAck, Message, MessageKind, OperationError, ServiceConfig, StreamEof,
-    StreamRef, server,
+    StreamError, StreamRef, server,
 };
 
 const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -321,6 +321,61 @@ async fn headers_for_reset_stream() {
     let frm = peer.goaway().await;
     assert_eq!(frm.reason(), Reason::PROTOCOL_ERROR);
     assert_eq!(frm.last_stream_id(), 5);
+}
+
+/// STATEMENT: A request or trailers with an invalid field name or value, or with an unknown
+/// pseudo-header, reset only their stream (RFC 9113 §8.1.1).
+///
+/// HOW:
+/// - For each field, start a fresh handshaken server, hold a request on stream 1 and open
+///   stream 3 without `END_STREAM`.
+/// - Send a request with the field on stream 5, adding it to the HPACK dynamic table, and
+///   trailers with the same field by index on stream 3. Assert each gets a `Reset` with
+///   `Reason::PROTOCOL_ERROR`.
+/// - Answer the held request, send a valid one on stream 7, and assert both get `200`.
+#[ntex::test]
+async fn malformed_fields_reset_only_their_stream() {
+    let fields: [&[u8]; 8] = [
+        b"\x40\x04X-Id\x01a",
+        b"\x40\x03x y\x01a",
+        b"\x40\x00\x01a",
+        b"\x40\x01x\x03a\nb",
+        b"\x40\x04:foo\x01a",
+        b"\x42\x03G T",
+        b"\x48\x03abc",
+        b"\x41\x01\xff",
+    ];
+    for field in fields {
+        let label = field.escape_ascii();
+        let peer = start_default().await;
+        let path = [&REQUEST[..2], b"\x04\x05/hold"].concat();
+        peer.write(&raw_frame(1, END_HEADERS | END_STREAM, 1, &path));
+        let held = peer.held().await;
+        let path = [&REQUEST[..2], b"\x04\x05/open"].concat();
+        peer.write(&raw_frame(1, END_HEADERS, 3, &path));
+
+        let block = [&REQUEST[..], field].concat();
+        peer.write(&raw_frame(1, END_HEADERS | END_STREAM, 5, &block));
+        peer.write(&raw_frame(1, END_HEADERS | END_STREAM, 3, &[0xbe]));
+        for id in [5, 3] {
+            let rst = peer.reset().await;
+            assert_eq!(rst.stream_id(), id, "{label}");
+            assert_eq!(rst.reason(), Reason::PROTOCOL_ERROR, "{label}");
+        }
+
+        held.send_response(StatusCode::OK, HeaderMap::new(), true)
+            .unwrap();
+        peer.write(&raw_frame(1, END_HEADERS | END_STREAM, 7, &REQUEST));
+        for id in [1, 7] {
+            match peer.recv().await {
+                Some(Frame::Headers(hdrs)) => {
+                    assert_eq!(hdrs.stream_id(), id, "{label}");
+                    assert_eq!(hdrs.pseudo().status, Some(StatusCode::OK), "{label}");
+                }
+                frm => panic!("expected HEADERS for {label}: {frm:?}"),
+            }
+        }
+    }
 }
 
 /// STATEMENT: Headers using an older stream ID cause a connection error.
@@ -662,7 +717,8 @@ async fn write_timeout() {
 /// - For each case, start a fresh handshaken server, open stream 1 without `END_STREAM`, and
 ///   confirm a ping succeeds.
 /// - Send a `GoAway` on stream 1, a 4-byte `GoAway`, a `Continuation` for another stream than
-///   its `Headers`, or a `PushPromise`.
+///   its `Headers`, a `PushPromise`, or `Headers` with an uppercase field name followed by an
+///   unknown table index.
 /// - Assert `GoAway` has the expected reason and last stream ID 1, the control event is a
 ///   protocol error with the expected `ConnectionError::Decoder` error, the stream 1
 ///   `Disconnect` and the response sent from its handler both report that error, and the
@@ -671,7 +727,9 @@ async fn write_timeout() {
 async fn decoder_errors_close_connection() {
     let mut split_headers = raw_frame(1, END_STREAM, 3, &REQUEST);
     split_headers.extend(raw_frame(9, END_HEADERS, 5, &[]));
-    let cases: [(Vec<u8>, Reason, &str); 4] = [
+    let mut bad_index = REQUEST.to_vec();
+    bad_index.extend([0x40, 1, b'X', 1, b'a', 0xff, 0]);
+    let cases: [(Vec<u8>, Reason, &str); 5] = [
         (
             raw_frame(7, 0, 1, &[0; 8]),
             Reason::PROTOCOL_ERROR,
@@ -691,6 +749,11 @@ async fn decoder_errors_close_connection() {
             raw_frame(5, END_HEADERS, 1, &[0, 0, 0, 2]),
             Reason::PROTOCOL_ERROR,
             "Decoder(UnexpectedPushPromise)",
+        ),
+        (
+            raw_frame(1, END_HEADERS | END_STREAM, 3, &bad_index),
+            Reason::COMPRESSION_ERROR,
+            "Decoder(Hpack(InvalidTableIndex))",
         ),
     ];
 
@@ -1048,6 +1111,63 @@ async fn client_invalid_headers_for_closed_stream() {
             (StreamId::CLIENT, Reason::STREAM_CLOSED)
         ]
     );
+}
+
+/// STATEMENT: A response with an invalid field name fails only its request (RFC 9113 §8.1.1).
+///
+/// HOW:
+/// - Start an in-memory client and send requests on streams 1 and 3.
+/// - Answer stream 1 with `200` and an uppercase field name, and stream 3 with `200`.
+/// - Assert the first request fails with `FrameError::MalformedMessage` and the second gets its
+///   response, the client stays open, and its output has a single `Reset`, for stream 1 with
+///   `Reason::PROTOCOL_ERROR`.
+#[ntex::test]
+async fn client_malformed_response_fails_only_its_request() {
+    let (client, srv) = simple_client();
+    let mut streams = Vec::new();
+    for _ in 0..2 {
+        let stream = client.send(Method::GET, "/".into(), HeaderMap::new(), true).await;
+        streams.push(stream.unwrap());
+    }
+
+    srv.write(raw_frame(
+        1,
+        END_HEADERS | END_STREAM,
+        1,
+        b"\x88\x40\x04X-Id\x01a",
+    ));
+    srv.write(raw_frame(1, END_HEADERS | END_STREAM, 3, &[0x88]));
+
+    let msg = timeout(Millis(1_000), streams[0].1.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match msg.kind() {
+        MessageKind::Eof(StreamEof::Error(err)) => assert_eq!(
+            **err,
+            StreamError::InvalidFrame(frame::FrameError::MalformedMessage)
+        ),
+        kind => panic!("expected stream error: {kind:?}"),
+    }
+    let msg = timeout(Millis(1_000), streams[1].1.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match msg.kind() {
+        MessageKind::Headers { pseudo, .. } => assert_eq!(pseudo.status, Some(StatusCode::OK)),
+        kind => panic!("expected response headers: {kind:?}"),
+    }
+    sleep(Millis(50)).await;
+    assert!(!client.is_closed());
+
+    let resets: Vec<_> = client_output(&srv)
+        .into_iter()
+        .filter_map(|frm| match frm {
+            Frame::Reset(rst) => Some((rst.stream_id(), rst.reason())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resets, [(StreamId::CLIENT, Reason::PROTOCOL_ERROR)]);
 }
 
 /// STATEMENT: A client does not open new streams after receiving `GoAway`.

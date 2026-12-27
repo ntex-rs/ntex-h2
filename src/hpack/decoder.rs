@@ -20,8 +20,8 @@ pub struct Decoder {
     table: Table,
     buffer: BytesMut,
     paths: PathCache,
-    /// Whether a decoded pseudo-header value has a control character, space or DEL
-    invalid_pseudo: bool,
+    /// Whether a decoded field is malformed
+    malformed: bool,
 }
 
 /// Error decoding an HPACK header block.
@@ -179,12 +179,26 @@ enum Representation {
 #[derive(Debug)]
 struct Table {
     // Newest entry first
-    entries: VecDeque<Header>,
+    entries: VecDeque<Entry>,
     size: usize,
     max_size: usize,
     /// Number of entries with an invalid pseudo-header value. Entries are checked on
     /// use only while it is not zero.
     invalid: usize,
+}
+
+/// Dynamic table entry.
+#[derive(Debug, PartialEq)]
+enum Entry {
+    Valid(Header),
+    /// A field with an invalid name or value that `Header` cannot hold.
+    ///
+    /// The peer's table has it, so it takes up an index and its size, and later fields may
+    /// use its name.
+    Malformed {
+        name: Bytes,
+        value_len: usize,
+    },
 }
 
 /// Recently decoded `:path` literals, keyed on their encoded octets.
@@ -241,7 +255,7 @@ impl Decoder {
             table: Table::new(size),
             buffer: BytesMut::with_capacity(4096),
             paths: PathCache::default(),
-            invalid_pseudo: false,
+            malformed: false,
         }
     }
 
@@ -254,17 +268,19 @@ impl Decoder {
         self.table = Table::new(self.table.max_size);
         self.buffer = BytesMut::new();
         self.paths = PathCache::default();
-        self.invalid_pseudo = false;
+        self.malformed = false;
     }
 
-    /// Returns whether a `:authority`, `:scheme`, `:path` or `:protocol` value
-    /// decoded since the last call has a control character, space or DEL.
+    /// Returns whether a field decoded since the last call is malformed.
+    ///
+    /// Such a field was skipped by `decode_message`, or is a `:authority`, `:scheme`,
+    /// `:path` or `:protocol` value with a control character, space or DEL.
     ///
     /// A value is checked once, when it is read from a literal. Only valid
     /// values are kept in the `:path` cache, and dynamic table entries are
     /// checked on use only while the table holds an invalid one.
-    pub(crate) fn take_invalid_pseudo(&mut self) -> bool {
-        std::mem::take(&mut self.invalid_pseudo)
+    pub(crate) fn take_malformed(&mut self) -> bool {
+        std::mem::take(&mut self.malformed)
     }
 
     #[cfg(test)]
@@ -296,12 +312,32 @@ impl Decoder {
     where
         F: FnMut(Header),
     {
+        self.decode_with(src, false, f)
+    }
+
+    /// Decodes the HPACK header block of a request, response or trailers.
+    ///
+    /// Works like [`decode`](Self::decode), but skips a field with an invalid name or value
+    /// instead of failing. Such a field makes only its message malformed (RFC 9113 §8.1.1),
+    /// so the rest of the block is decoded to keep the dynamic table in sync. The caller
+    /// must check `take_malformed`.
+    pub(crate) fn decode_message<F>(&mut self, src: &mut Bytes, f: F) -> Result<(), DecoderError>
+    where
+        F: FnMut(Header),
+    {
+        self.decode_with(src, true, f)
+    }
+
+    fn decode_with<F>(&mut self, src: &mut Bytes, skip: bool, f: F) -> Result<(), DecoderError>
+    where
+        F: FnMut(Header),
+    {
         if let Some(size) = self.max_size_update.take() {
             self.last_max_update = size;
         }
 
         let mut input = Input::new(src);
-        let res = self.decode_block(&mut input, f);
+        let res = self.decode_block(&mut input, skip, f);
         let (committed, len) = (input.committed, input.data.len());
 
         if committed == len {
@@ -313,7 +349,7 @@ impl Decoder {
         res
     }
 
-    fn decode_block<F>(&mut self, src: &mut Input<'_>, mut f: F) -> Result<(), DecoderError>
+    fn decode_block<F>(&mut self, src: &mut Input<'_>, skip: bool, mut f: F) -> Result<(), DecoderError>
     where
         F: FnMut(Header),
     {
@@ -326,16 +362,18 @@ impl Decoder {
                     // tracing::trace!(rem = src.remaining(), kind = %"Indexed");
                     can_resize = false;
                     let index = decode_int(src, 7)?;
-                    self.table.visit(index, &mut self.invalid_pseudo, &mut f)?;
+                    self.table.visit(index, &mut self.malformed, &mut f)?;
                     src.commit();
                 }
                 Representation::LiteralWithIndexing => {
                     // tracing::trace!(rem = src.remaining(), kind = %"LiteralWithIndexing");
                     can_resize = false;
-                    let entry = self.decode_literal(src, true, true)?;
+                    let Some(entry) = self.decode_field(src, true, true, skip)? else {
+                        continue;
+                    };
 
-                    // The value can be invalid only if `invalid_pseudo` is set
-                    self.table.insert(entry.clone(), self.invalid_pseudo);
+                    // The value can be invalid only if `malformed` is set
+                    self.table.insert(entry.clone(), self.malformed);
                     src.commit();
 
                     f(entry);
@@ -343,7 +381,9 @@ impl Decoder {
                 Representation::LiteralWithoutIndexing => {
                     // tracing::trace!(rem = src.remaining(), kind = %"LiteralWithoutIndexing");
                     can_resize = false;
-                    let entry = self.decode_literal(src, false, true)?;
+                    let Some(entry) = self.decode_field(src, false, true, skip)? else {
+                        continue;
+                    };
                     src.commit();
                     f(entry);
                 }
@@ -351,7 +391,9 @@ impl Decoder {
                     // tracing::trace!(rem = src.remaining(), kind = %"LiteralNeverIndexed");
                     can_resize = false;
                     // Sensitive values are not kept in the `:path` cache
-                    let entry = self.decode_literal(src, false, false)?;
+                    let Some(entry) = self.decode_field(src, false, false, skip)? else {
+                        continue;
+                    };
                     src.commit();
 
                     // TODO: Track that this should never be indexed
@@ -391,6 +433,22 @@ impl Decoder {
         Ok(())
     }
 
+    /// Decodes a literal field, or returns `None` if it is malformed and was skipped.
+    #[inline]
+    fn decode_field(
+        &mut self,
+        buf: &mut Input<'_>,
+        index: bool,
+        cache: bool,
+        skip: bool,
+    ) -> Result<Option<Header>, DecoderError> {
+        match self.decode_literal(buf, index, cache) {
+            Ok(entry) => Ok(Some(entry)),
+            Err(err) if skip && self.skip_malformed(buf, index, err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     fn decode_literal(
         &mut self,
         buf: &mut Input<'_>,
@@ -406,7 +464,7 @@ impl Decoder {
             // Literal name
             let name = self.decode_string(buf)?;
             let value = self.decode_string(buf)?;
-            Header::decode(&name, value, &mut self.invalid_pseudo)
+            Header::decode(&name, value, &mut self.malformed)
         } else if cache && (table_idx == 4 || table_idx == 5) {
             // static `:path` name
             self.decode_path(buf)
@@ -415,9 +473,42 @@ impl Decoder {
             self.table.check_index(table_idx)?;
             let value = self.decode_string(buf)?;
 
-            self.table
-                .get_with_value(table_idx, value, &mut self.invalid_pseudo)
+            self.table.get_with_value(table_idx, value, &mut self.malformed)
         }
+    }
+
+    /// Skips the literal that failed with `err` if only its name or value is invalid.
+    ///
+    /// Returns `false` if the literal itself cannot be decoded, which is a connection error
+    /// (RFC 9113 §4.3).
+    #[cold]
+    #[inline(never)]
+    fn skip_malformed(&mut self, buf: &mut Input<'_>, index: bool, err: DecoderError) -> bool {
+        // Read the literal again, without checking its name and value
+        buf.pos = buf.committed;
+        let Ok((name, value)) = self.decode_raw_literal(buf, index) else {
+            return false;
+        };
+        log::trace!("skip malformed header field {name:?}; err={err:?}");
+
+        if index {
+            self.table.insert_malformed(name, value.len());
+        }
+        self.malformed = true;
+        buf.commit();
+        true
+    }
+
+    fn decode_raw_literal(
+        &mut self,
+        buf: &mut Input<'_>,
+        index: bool,
+    ) -> Result<(Bytes, Bytes), DecoderError> {
+        let name = match decode_int(buf, if index { 6 } else { 4 })? {
+            0 => self.decode_string(buf)?,
+            idx => self.table.name(idx)?,
+        };
+        Ok((name, self.decode_string(buf)?))
     }
 
     /// Decodes a `:path` value, reusing a recently decoded one.
@@ -442,7 +533,7 @@ impl Decoder {
         let mut invalid = false;
         let value = pseudo_value(self.string_value(buf, huff, range)?, &mut invalid)?;
         if invalid {
-            self.invalid_pseudo = true;
+            self.malformed = true;
             return Ok(Header::Path(value));
         }
         match lookup {
@@ -706,11 +797,11 @@ impl Table {
         self.size
     }
 
-    /// Passes the entry at `index` to `f`.
+    /// Passes the entry at `index` to `f`, except for a malformed one.
     ///
-    /// Sets `invalid` if the entry has an invalid pseudo-header value. Indices 1 to 61
-    /// address the static table and higher ones the dynamic table, newest first
-    /// ([HPACK section 2.3.3]).
+    /// Sets `invalid` if the entry is malformed or has an invalid pseudo-header value.
+    /// Indices 1 to 61 address the static table and higher ones the dynamic table, newest
+    /// first ([HPACK section 2.3.3]).
     ///
     /// [HPACK section 2.3.3]: https://www.rfc-editor.org/rfc/rfc7541#section-2.3.3
     #[inline]
@@ -728,10 +819,15 @@ impl Table {
                     .entries
                     .get(index - 62)
                     .ok_or(DecoderError::InvalidTableIndex)?;
-                if self.invalid != 0 && entry.has_invalid_value() {
-                    *invalid = true;
+                match entry {
+                    Entry::Valid(entry) => {
+                        if self.invalid != 0 && entry.has_invalid_value() {
+                            *invalid = true;
+                        }
+                        f(entry.clone());
+                    }
+                    Entry::Malformed { .. } => *invalid = true,
                 }
-                f(entry.clone());
             }
         }
         Ok(())
@@ -764,9 +860,23 @@ impl Table {
         }
 
         match self.entries.get(index - 62) {
-            Some(e) => e.name().decode_entry(value, invalid),
+            Some(Entry::Valid(e)) => e.name().decode_entry(value, invalid),
+            Some(Entry::Malformed { name, .. }) => Header::decode(name, value, invalid),
             None => Err(DecoderError::InvalidTableIndex),
         }
+    }
+
+    /// Returns the name of the entry at `index`.
+    fn name(&self, index: usize) -> Result<Bytes, DecoderError> {
+        self.check_index(index)?;
+        if index <= 61 {
+            return Ok(Bytes::copy_from_slice(get_static(index).name().as_slice()));
+        }
+
+        Ok(match &self.entries[index - 62] {
+            Entry::Valid(e) => Bytes::copy_from_slice(e.name().as_slice()),
+            Entry::Malformed { name, .. } => name.clone(),
+        })
     }
 
     /// Inserts an entry, evicting the oldest entries to make room.
@@ -785,7 +895,22 @@ impl Table {
             }
 
             // Detach the entry so it does not retain the frame or the decoding buffer
-            self.entries.push_front(entry.detach());
+            self.entries.push_front(Entry::Valid(entry.detach()));
+        }
+    }
+
+    /// Inserts a malformed field like `insert`.
+    fn insert_malformed(&mut self, mut name: Bytes, value_len: usize) {
+        // The name must not retain the frame or the decoding buffer
+        name.trimdown();
+        let entry = Entry::Malformed { name, value_len };
+        let len = entry.len();
+
+        self.reserve(len);
+
+        if self.size + len <= self.max_size {
+            self.size += len;
+            self.entries.push_front(entry);
         }
     }
 
@@ -822,9 +947,22 @@ impl Table {
     }
 
     /// Updates the invalid entry count for an evicted entry.
-    fn forget_invalid(&mut self, entry: &Header) {
-        if self.invalid != 0 && entry.has_invalid_value() {
+    fn forget_invalid(&mut self, entry: &Entry) {
+        if self.invalid != 0 && matches!(entry, Entry::Valid(e) if e.has_invalid_value()) {
             self.invalid -= 1;
+        }
+    }
+}
+
+// ===== impl Entry =====
+
+impl Entry {
+    /// Returns the size of the entry, see `Header::len`.
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Entry::Valid(e) => e.len(),
+            Entry::Malformed { name, value_len } => name.len() + value_len + 32,
         }
     }
 }
@@ -1207,6 +1345,9 @@ mod test {
         assert_eq!(de.table.entries.len(), 2);
 
         for entry in &de.table.entries {
+            let Entry::Valid(entry) = entry else {
+                panic!("unexpected entry: {entry:?}")
+            };
             let ptr = match entry {
                 Header::Field { value, .. } => value.as_bytes().as_ptr(),
                 Header::Path(v) => v.as_bytes().as_ptr(),
@@ -1278,7 +1419,7 @@ mod test {
         );
         assert_eq!(
             de.table.entries[0],
-            Header::new(&foo, Bytes::from_static(b"bar")).unwrap()
+            Entry::Valid(Header::new(&foo, Bytes::from_static(b"bar")).unwrap())
         );
     }
 
@@ -1410,7 +1551,10 @@ mod test {
         let mut indexed = block.clone();
         indexed[0] = 0x44;
         assert_eq!(decode_one_path(&mut de, &indexed).unwrap(), PATH);
-        assert_eq!(de.table.entries[0], Header::Path(ByteString::from(PATH)));
+        assert_eq!(
+            de.table.entries[0],
+            Entry::Valid(Header::Path(ByteString::from(PATH)))
+        );
 
         de.release();
         assert_eq!(cached_paths(&de), Vec::<(&[u8], Option<&str>)>::new());
@@ -1685,7 +1829,7 @@ mod test {
     /// HOW:
     /// - Use a table that holds two 45-byte `:authority` entries and insert `a b`
     ///   (invalid), `abc`, `c d` (invalid, evicts `a b`) and `xyz` (evicts `abc`), checking
-    ///   `take_invalid_pseudo` after each and that `Table::invalid` stays 1.
+    ///   `take_malformed` after each and that `Table::invalid` stays 1.
     /// - Reference `c d` by index 63 and check it is flagged.
     /// - Insert `123`, which evicts `c d`, and check that `Table::invalid` is 0 and that
     ///   referencing both remaining entries is not flagged.
@@ -1693,7 +1837,7 @@ mod test {
     fn evicting_invalid_pseudo_entry_updates_count() {
         fn decode(de: &mut Decoder, block: &[u8]) -> bool {
             de.decode(&mut Bytes::copy_from_slice(block), |_| {}).unwrap();
-            de.take_invalid_pseudo()
+            de.take_malformed()
         }
         // literal with incremental indexing, static `:authority` name
         let insert = |value: &[u8; 3]| [0x41, 3, value[0], value[1], value[2]];
@@ -1780,6 +1924,99 @@ mod test {
             assert_eq!(res, Err(err), "{label}");
             assert!(headers.is_empty(), "{label}: {headers:?}");
         }
+    }
+
+    /// STATEMENT: `decode_message` skips a field with an invalid name or value and keeps the
+    /// dynamic table in sync with the peer's.
+    ///
+    /// HOW:
+    /// - For each kind of malformed field, with plain and Huffman strings, decode a block with
+    ///   `a: 1`, the field with and without indexing, and `b: 2`. Check that only `a` and `b`
+    ///   are emitted, that the block is flagged, and that the table grows by the three indexed
+    ///   fields.
+    /// - Reference `b` and `a` by index and check they are emitted and not flagged, then the
+    ///   malformed entry and check it is flagged only.
+    /// - Use the name of the malformed entry with another value and check it is emitted if the
+    ///   name is valid and flagged if not.
+    /// - Set the table size to 0 and insert a malformed field, and check the table is empty.
+    /// - Evict a malformed entry from a full table and check that a remaining `:authority`
+    ///   value with a space is still flagged.
+    #[test]
+    fn malformed_fields_keep_table_in_sync() {
+        fn decode(de: &mut Decoder, block: &[u8]) -> (Vec<Header>, bool) {
+            let mut headers = vec![];
+            let mut src = Bytes::copy_from_slice(block);
+            de.decode_message(&mut src, |h| headers.push(h)).unwrap();
+            assert!(src.is_empty());
+            (headers, de.take_malformed())
+        }
+        fn string(dst: &mut Vec<u8>, value: &[u8], huff: bool) {
+            let encoded = huff_encode(value);
+            let (flag, value) = if huff { (0x80, &encoded[..]) } else { (0, value) };
+            dst.push(flag | u8::try_from(value.len()).unwrap());
+            dst.extend_from_slice(value);
+        }
+        fn header(name: &'static [u8], value: &'static [u8]) -> Header {
+            Header::new(&Bytes::from_static(name), Bytes::from_static(value)).unwrap()
+        }
+        const A: &[u8] = &[0x40, 1, b'a', 1, b'1'];
+        const B: &[u8] = &[0x40, 1, b'b', 1, b'2'];
+
+        // static name index or 0, name, invalid value, whether the name is valid
+        let cases: [(u8, &[u8], &[u8], bool); 9] = [
+            (0, b"X-Id", b"200", false),
+            (0, b"x y", b"200", false),
+            (0, b"", b"200", false),
+            (0, b":foo", b"200", false),
+            (0, b"x-lf", b"a\nb", true),
+            (0, b":scheme", b"\xff", true),
+            (2, b":method", b"G T", true),
+            (4, b":path", b"/\xff", true),
+            (8, b":status", b"abc", true),
+        ];
+        let mut de = Decoder::default();
+        for (index, name, value, valid_name) in cases {
+            for huff in [false, true] {
+                let mut field = vec![0x40 | index];
+                if index == 0 {
+                    string(&mut field, name, huff);
+                }
+                string(&mut field, value, huff);
+                let mut block = [A, &field].concat();
+                field[0] = index;
+                block.extend([&field, B].concat());
+
+                let label = format!("{name:?}: {value:?}, huffman: {huff}");
+                let size = de.table.size() + 34 + (32 + name.len() + value.len()) + 34;
+                let (a, b) = (header(b"a", b"1"), header(b"b", b"2"));
+                assert_eq!(
+                    decode(&mut de, &block),
+                    (vec![a.clone(), b.clone()], true),
+                    "{label}"
+                );
+                assert_eq!(de.table.size(), size, "{label}");
+
+                assert_eq!(decode(&mut de, &[0xbe, 0xc0]), (vec![b, a], false), "{label}");
+                assert_eq!(decode(&mut de, &[0xbf]), (vec![], true), "{label}");
+
+                // literal without indexing, name index 63
+                let res = decode(&mut de, &[0x0f, 63 - 15, 3, b'2', b'0', b'0']);
+                if valid_name {
+                    assert_eq!(res, (vec![header(name, b"200")], false), "{label}");
+                } else {
+                    assert_eq!(res, (vec![], true), "{label}");
+                }
+            }
+        }
+        assert_eq!(decode(&mut de, &[0x20, 0x40, 1, b'X', 1, b'a']), (vec![], true));
+        assert_eq!((de.table.size(), de.table.entries.len()), (0, 0));
+
+        let mut de = Decoder::new(2 * 45);
+        assert!(decode(&mut de, b"\x40\x04X-Id\x09123456789").1);
+        assert!(decode(&mut de, b"\x41\x03a b").1);
+        assert!(!decode(&mut de, b"\x41\x03xyz").1);
+        assert_eq!(de.table.entries.len(), 2);
+        assert!(decode(&mut de, &[0xbf]).1);
     }
 
     /// STATEMENT: `Name::as_slice` returns the wire name of every pseudo-header, which
