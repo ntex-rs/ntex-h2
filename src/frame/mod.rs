@@ -185,7 +185,8 @@ impl From<InvalidFrame> for Frame {
 /// [`reason`](Self::reason) returns the error code sent to the peer.
 #[derive(thiserror::Error, Debug, Copy, Clone, PartialEq, Eq)]
 pub enum FrameError {
-    /// A `PING`, `GOAWAY` or `WINDOW_UPDATE` frame has an invalid length.
+    /// A `PING`, `GOAWAY` or `WINDOW_UPDATE` frame has an invalid length, or a `DATA` or
+    /// `HEADERS` frame is too short for its pad length or priority fields.
     #[error("Invalid frame length")]
     BadFrameSize,
 
@@ -193,8 +194,7 @@ pub enum FrameError {
     #[error("Frame size exceeded")]
     MaxFrameSize,
 
-    /// The padding does not fit in the frame payload, or a padded `DATA` frame has no pad
-    /// length field.
+    /// The padding does not fit in the frame payload.
     #[error("The padding length was larger than the frame-header-specified length of the payload")]
     TooMuchPadding,
 
@@ -230,10 +230,9 @@ pub enum FrameError {
     #[error("An invalid stream identifier was provided")]
     InvalidStreamId,
 
-    /// A header block is malformed (RFC 9113 §8.1.1), or a `HEADERS` frame is too short
-    /// for its pad length or priority fields.
+    /// A header block is malformed (RFC 9113 §8.1.1).
     ///
-    /// A malformed header block is a stream error.
+    /// This is a stream error.
     #[error("A request or response is malformed")]
     MalformedMessage,
 
