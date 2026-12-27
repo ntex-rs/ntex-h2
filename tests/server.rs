@@ -1,4 +1,4 @@
-use std::{cell::Cell, io, rc::Rc};
+use std::{cell::Cell, io, rc::Rc, time::Duration, time::Instant};
 
 use ntex::http::{HeaderMap, Method, StatusCode};
 use ntex::io::{CloseReason, Io, IoBoxed, testing::IoTest};
@@ -330,19 +330,34 @@ async fn server_without_control_service() {
 }
 
 /// STATEMENT: After `ServiceConfig::shutdown` is requested, a connection served by
-/// `Server::run` disconnects gracefully: it sends `GoAway`, completes the open stream and the
-/// server returns.
+/// `Server::run` disconnects gracefully: it announces the shutdown, sends the final `GoAway`
+/// once the peer confirms it or after two seconds, and the server returns.
 ///
 /// HOW:
 /// - Run `Server::new` with a publish handler that requests `ServiceConfig::shutdown` when it
 ///   receives request headers and then sends a 200 response.
 /// - From a raw peer, send the preface, settings and a request on stream 1.
 /// - After 100ms send a `Ping` so the dispatcher is polled again and sees the shutdown flag.
-/// - Assert the server returns `Ok(())` within one second.
-/// - Decode the server output and assert it contains the stream 1 response headers and a
-///   `GoAway` with `Reason::NO_ERROR` and last stream 1.
+/// - Acknowledge the server's `Ping` and assert the server returns `Ok(())` within one second.
+/// - Repeat without the acknowledgment on a new connection. Its shutdown starts before the
+///   request is read, because the flag stays set. Assert the server returns `Ok(())` after about
+///   two seconds.
+/// - Decode the server output and assert it contains the stream 1 response headers and two
+///   `GoAway` frames with `Reason::NO_ERROR`: for `StreamId::MAX`, then for stream 1.
 #[ntex::test]
 async fn server_run_disconnects_on_shutdown() {
+    let elapsed = shutdown_idle_connection(true).await;
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+
+    let elapsed = shutdown_idle_connection(false).await;
+    assert!(
+        elapsed > Duration::from_millis(1_500) && elapsed < Duration::from_secs(4),
+        "{elapsed:?}"
+    );
+}
+
+/// Shuts down a server connection after its only request, returns how long it took.
+async fn shutdown_idle_connection(confirm: bool) -> Duration {
     let (io, peer) = IoTest::create();
     io.remote_buffer_cap(1024 * 1024);
     peer.remote_buffer_cap(1024 * 1024);
@@ -382,18 +397,39 @@ async fn server_run_disconnects_on_shutdown() {
     let mut buf = BytePages::default();
     codec.encode(frame::Ping::new([0; 8]).into(), &mut buf).unwrap();
     peer.write(buf.freeze());
+    let start = Instant::now();
+    ntex::time::sleep(Millis(100)).await;
 
-    ntex::time::timeout(Millis(1_000), rx)
+    let read = || {
+        let mut buf = BytesMut::copy_from_slice(peer.read_any());
+        let mut frames = Vec::new();
+        while let Some(frm) = codec.decode(&mut buf).unwrap() {
+            frames.push(frm);
+        }
+        frames
+    };
+    let mut frames = read();
+    if confirm {
+        let payload = frames
+            .iter()
+            .find_map(|frm| match frm {
+                frame::Frame::Ping(ping) if !ping.is_ack() => Some(*ping.payload()),
+                _ => None,
+            })
+            .expect("no ping");
+        let mut buf = BytePages::default();
+        codec.encode(frame::Ping::pong(payload).into(), &mut buf).unwrap();
+        peer.write(buf.freeze());
+    }
+
+    ntex::time::timeout(Millis(5_000), rx)
         .await
         .expect("server did not stop")
         .unwrap()
         .unwrap();
+    let elapsed = start.elapsed();
 
-    let mut buf = BytesMut::copy_from_slice(peer.read_any());
-    let mut frames = Vec::new();
-    while let Some(frm) = codec.decode(&mut buf).unwrap() {
-        frames.push(frm);
-    }
+    frames.extend(read());
     assert!(
         frames.iter().any(|frm| matches!(
             frm,
@@ -402,14 +438,90 @@ async fn server_run_disconnects_on_shutdown() {
         )),
         "{frames:?}"
     );
-    assert!(
-        frames.iter().any(|frm| matches!(
-            frm,
-            frame::Frame::GoAway(frm)
-                if frm.reason() == frame::Reason::NO_ERROR && frm.last_stream_id() == 1
-        )),
-        "{frames:?}"
+    let goaways: Vec<_> = frames
+        .iter()
+        .filter_map(|frm| match frm {
+            frame::Frame::GoAway(frm) => Some((frm.reason(), frm.last_stream_id())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        goaways,
+        [
+            (frame::Reason::NO_ERROR, frame::StreamId::MAX),
+            (frame::Reason::NO_ERROR, 1.into())
+        ]
     );
+    elapsed
+}
+
+/// STATEMENT: A shutdown does not raise the last stream ID of a `GOAWAY` that is already sent
+/// (RFC 9113 §6.8).
+///
+/// HOW:
+/// - From a raw peer, send a request on stream 1 and a `GOAWAY`, which the server answers with
+///   its final `GOAWAY`.
+/// - Request `ServiceConfig::shutdown` 100ms later while the request is open, wake the server
+///   with a `Ping`, then complete the request.
+/// - Assert the server returns and its only `GOAWAY` has last stream 1.
+#[ntex::test]
+async fn shutdown_after_peer_goaway() {
+    let (io, peer) = IoTest::create();
+    io.remote_buffer_cap(1024 * 1024);
+    peer.remote_buffer_cap(1024 * 1024);
+
+    let server = Server::new(async |msg: Message| {
+        if let MessageKind::Headers { .. } = msg.kind {
+            ntex::time::sleep(Millis(100)).await;
+            ServiceConfig::shutdown();
+            ntex::time::sleep(Millis(200)).await;
+            msg.stream()
+                .send_response(StatusCode::OK, HeaderMap::new(), true)
+                .unwrap();
+        }
+        Ok::<_, ()>(())
+    });
+
+    let codec = Codec::default();
+    let pseudo = frame::PseudoHeaders {
+        method: Some(Method::GET),
+        scheme: Some("http".into()),
+        authority: Some("localhost".into()),
+        path: Some("/".into()),
+        ..Default::default()
+    };
+    let mut buf = BytePages::default();
+    codec.encode(frame::Settings::default().into(), &mut buf).unwrap();
+    let hdrs = frame::Headers::new(1.into(), pseudo, HeaderMap::new(), true);
+    codec.encode(hdrs.into(), &mut buf).unwrap();
+    codec
+        .encode(frame::GoAway::new(frame::Reason::NO_ERROR).into(), &mut buf)
+        .unwrap();
+    peer.write(PREFACE);
+    peer.write(buf.freeze());
+    let (tx, rx) = ntex::channel::oneshot::channel();
+    ntex::rt::spawn(async move {
+        let _ = tx.send(server.run(Io::new(io, SharedCfg::default())).await);
+    });
+    ntex::time::sleep(Millis(200)).await;
+
+    let mut buf = BytePages::default();
+    codec.encode(frame::Ping::new([0; 8]).into(), &mut buf).unwrap();
+    peer.write(buf.freeze());
+    ntex::time::timeout(Millis(1_000), rx)
+        .await
+        .expect("server did not stop")
+        .unwrap()
+        .unwrap();
+
+    let mut buf = BytesMut::copy_from_slice(peer.read_any());
+    let mut goaways = Vec::new();
+    while let Some(frm) = codec.decode(&mut buf).unwrap() {
+        if let frame::Frame::GoAway(frm) = frm {
+            goaways.push(frm.last_stream_id());
+        }
+    }
+    assert_eq!(goaways, [1]);
 }
 
 /// Serves one connection with `Server::run` or `handle_one2`, sends the preface, a request on
@@ -469,8 +581,8 @@ async fn close_reason(
 ///   and check `IoRef::close_reason()` after the server returns.
 /// - Send a `GOAWAY` without open streams, overflow the connection send window, and fail the
 ///   publish call; expect `PeerGone`, `Decoder` and `Service`.
-/// - Request `ServiceConfig::shutdown` from the publish call and wake the server with a `Ping`;
-///   expect `Shutdown`.
+/// - Request `ServiceConfig::shutdown` from the publish call and wake the server with a peer
+///   `GOAWAY`, which also ends the shutdown notice; expect `Shutdown`.
 #[ntex::test]
 async fn server_close_reasons() {
     async fn respond(msg: Message) -> Result<(), ()> {
@@ -502,7 +614,7 @@ async fn server_close_reasons() {
             ServiceConfig::shutdown();
             respond(msg).await
         };
-        let frm = frame::Ping::new([0; 8]);
+        let frm = frame::GoAway::new(frame::Reason::NO_ERROR);
         let reason = close_reason(run, shutdown, frm.into()).await;
         assert_eq!(reason, Some(CloseReason::Shutdown));
     }

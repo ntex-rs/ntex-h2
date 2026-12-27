@@ -50,6 +50,11 @@
   short for its pad length or priority fields (RFC 9113 §4.2). Before, the code was
   `PROTOCOL_ERROR`
 
+* Serve requests that are on their way when a server shuts down gracefully (RFC 9113
+  §6.8). It asks the client to stop opening streams and refuses new ones after a round
+  trip, or after two seconds if the client does not answer. Before, requests sent up to
+  a round trip before the shutdown could fail
+
 ## [4.10.1] - 2026-12-24
 
 * Accept frames up to `ServiceConfig::set_max_frame_size()` from the start of the

@@ -404,9 +404,15 @@ impl ServiceConfig {
     /// Requests shutdown for services running on the current thread.
     ///
     /// The flag is global for the thread and cannot be reset. Server connections check it the
-    /// next time their dispatcher is polled and then disconnect gracefully: they send
-    /// `GOAWAY(NO_ERROR)`, refuse new streams with `REFUSED_STREAM` and close after the open
-    /// streams complete. Client connections do not check the flag.
+    /// next time their dispatcher is polled and then disconnect gracefully (RFC 9113 §6.8):
+    ///
+    /// - They send `GOAWAY(NO_ERROR)` with the largest stream ID and a `PING`, so the client
+    ///   stops opening streams. Requests that are already on their way are still served.
+    /// - Once the client acknowledges the `PING`, or after two seconds, they send `GOAWAY` with
+    ///   the last accepted stream ID, refuse new streams with `REFUSED_STREAM` and close after
+    ///   the open streams complete.
+    ///
+    /// Client connections do not check the flag.
     pub fn shutdown() {
         SHUTDOWN.with(|v| v.set(true));
     }

@@ -1,10 +1,12 @@
-use std::{convert::Infallible, error::Error, fmt, future::Future, future::poll_fn, pin::Pin};
+use std::{convert::Infallible, error::Error, fmt, pin::Pin, task::Context};
+use std::{future::Future, future::poll_fn};
 
 use ntex_io::{CloseReason, IoBoxed};
 use ntex_service::cfg::Cfg;
 use ntex_service::pipeline::{Pipeline, PipelineFactory};
 use ntex_service::{Ctx, IntoServiceFactory, RequestState, Service, ServiceFactory};
-use ntex_util::{channel::pool, time::timeout_checked};
+use ntex_util::channel::pool;
+use ntex_util::time::{Millis, Sleep, sleep, timeout_checked};
 
 use crate::control::{Control, ControlAck};
 use crate::{codec::Codec, config::ServiceConfig, connection::Connection, consts};
@@ -13,6 +15,26 @@ use crate::{dispatcher, dispatcher::Dispatcher, frame, message::Message};
 use super::ServerError;
 
 type ControlFactory<St, PErr, Err> = PipelineFactory<St, Control<PErr>, ControlAck, Err, Box<dyn Error>>;
+
+/// Time to wait until the client confirms a shutdown notice. It covers a slow
+/// round trip, and a client that does not answer delays shutdown by this time.
+const SHUTDOWN_NOTICE_TIMEOUT: Millis = Millis(2_000);
+
+/// Shuts down the connection gracefully once shutdown is requested on the thread.
+///
+/// `timeout` is set when shutdown starts.
+fn poll_shutdown(con: &Connection, timeout: &mut Option<Sleep>, cx: &mut Context<'_>) {
+    if con.config().is_shutdown() {
+        let timeout = timeout.get_or_insert_with(|| {
+            con.io().set_close_reason(CloseReason::Shutdown);
+            con.start_shutdown();
+            sleep(SHUTDOWN_NOTICE_TIMEOUT)
+        });
+        if timeout.poll_elapsed(cx).is_ready() {
+            con.disconnect_when_ready();
+        }
+    }
+}
 
 // Disconnects the streams and releases connection state when serving ends or is
 // cancelled. The dispatcher service can outlive the I/O dispatcher through detached
@@ -112,7 +134,8 @@ where
     /// [`ServiceConfig::set_handshake_timeout`](crate::ServiceConfig::set_handshake_timeout).
     ///
     /// After [`ServiceConfig::shutdown`](crate::ServiceConfig::shutdown) is requested on the
-    /// thread, the connection sends `GOAWAY` and closes after its open streams complete.
+    /// thread, the connection asks the client to stop opening streams with `GOAWAY` and closes
+    /// after its open streams complete.
     ///
     /// Dropping this future disconnects open streams and wakes their waiters.
     /// Cancellation does not wait for asynchronous service shutdown.
@@ -160,11 +183,9 @@ where
         // start protocol dispatcher
         let mut fut = dispatcher::io_dispatcher(io, codec, Dispatcher::new(con, pub_svc, ctl_svc));
 
+        let mut shutdown = None;
         poll_fn(|cx| {
-            if con2.config().is_shutdown() {
-                con2.io().set_close_reason(CloseReason::Shutdown);
-                con2.disconnect_when_ready();
-            }
+            poll_shutdown(&con2, &mut shutdown, cx);
             Pin::new(&mut fut).poll(cx)
         })
         .await
@@ -262,11 +283,9 @@ pub async fn handle_one2<Err: 'static, PErr: 'static>(
     // start protocol dispatcher
     let mut fut = dispatcher::io_dispatcher(io, codec, Dispatcher::new(con, pub_svc, ctl_svc));
 
+    let mut shutdown = None;
     poll_fn(|cx| {
-        if con2.config().is_shutdown() {
-            con2.io().set_close_reason(CloseReason::Shutdown);
-            con2.disconnect_when_ready();
-        }
+        poll_shutdown(&con2, &mut shutdown, cx);
         Pin::new(&mut fut).poll(cx)
     })
     .await
