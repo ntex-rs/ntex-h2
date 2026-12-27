@@ -46,6 +46,16 @@
 //! [`Control::ack`]. See the `examples` directory for complete servers and
 //! clients.
 //!
+//! The connection keeps reading frames while publish calls run or wait, so a
+//! handler that waits for send capacity receives the peer's `WINDOW_UPDATE`
+//! (RFC 9113 §5.2.2). A publish service that is not ready delays its calls. It
+//! pauses reading only when the connection starts.
+//!
+//! Limit concurrent requests with [`ServiceConfig::set_max_concurrent_streams`].
+//! An in-flight limit on the publish service also counts the calls that deliver
+//! payload. If request handlers hold all slots while they wait for payload, they
+//! never receive it.
+//!
 //! # Handshake
 //!
 //! Clients and servers require a transport that is ready for the HTTP/2 connection

@@ -305,6 +305,10 @@ where
     type Res = Option<Frame>;
     type Error = Err;
 
+    // `bind` is not forwarded on purpose, so readiness is checked only when the
+    // connection starts. Otherwise a publish service at its in-flight limit stops
+    // reading, and a handler that waits for `WINDOW_UPDATE` keeps its slot until the
+    // capacity timeout (RFC 9113 §5.2.2). Publish calls wait for readiness themselves.
     #[inline]
     async fn ready(&self, _: Ctx<'_, Self, ()>) -> Result<(), Self::Error> {
         let mut ready = pin!(async {

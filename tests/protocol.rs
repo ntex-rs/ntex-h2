@@ -2,16 +2,18 @@
 use std::cell::Cell;
 
 use ntex::channel::{mpsc, oneshot};
+use ntex::error::Error;
 use ntex::http::{HeaderMap, Method, StatusCode};
 use ntex::io::{Io, IoConfig, testing::IoTest};
 use ntex::service::{cfg::SharedCfg, fn_factory};
 use ntex::time::{Millis, Seconds, sleep, timeout};
-use ntex::util::{Bytes, BytesMut};
+use ntex::util::{Bytes, BytesMut, inflight::InFlightService};
 use ntex_codec::Decoder;
 use ntex_h2::control::Reason as CtlReason;
 use ntex_h2::frame::{self, Frame, Reason, StreamId};
 use ntex_h2::{
-    Codec, Control, ControlAck, Message, MessageKind, ServiceConfig, StreamEof, StreamRef, server,
+    Codec, Control, ControlAck, Message, MessageKind, OperationError, ServiceConfig, StreamEof,
+    StreamRef, server,
 };
 
 const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -1539,4 +1541,104 @@ async fn timeouts_while_service_not_ready() {
         .await
         .unwrap();
     assert_eq!(ping(true).await, *b"pingpong");
+}
+
+/// Responds to a request with the specified number of bytes.
+struct LargeResponse(usize);
+
+impl ntex::service::Service<(), Message> for LargeResponse {
+    type Res = ();
+    type Error = Error<OperationError>;
+
+    async fn call(&self, msg: Message, _: ntex::service::Ctx<'_, Self, ()>) -> Result<(), Self::Error> {
+        if let MessageKind::Headers { .. } = &msg.kind {
+            let stream = msg.stream();
+            stream.send_response(StatusCode::OK, HeaderMap::new(), false)?;
+            stream.send_payload(Bytes::from(vec![0; self.0]), true).await?;
+        }
+        Ok(())
+    }
+}
+
+/// STATEMENT: The connection keeps reading frames while the publish service is at its in-flight
+/// limit, so a handler that holds the last slot receives the `WINDOW_UPDATE` it waits for.
+///
+/// HOW:
+/// - Start a server with a publish service limited to one call, and request a response that is
+///   larger than the send window.
+/// - Read until the window is used up. Send a `Ping` and assert it is acknowledged while the
+///   handler still waits.
+/// - Send a `WindowUpdate` for the connection and the stream, and assert the rest of the
+///   response arrives with the end of the stream.
+#[ntex::test]
+async fn publish_limit_keeps_reading() {
+    const WINDOW: usize = 65_535;
+    const EXTRA: u32 = 10_000;
+    const SIZE: usize = WINDOW + EXTRA as usize;
+
+    let (cli, srv) = IoTest::create();
+    cli.remote_buffer_cap(1024 * 1024);
+    srv.remote_buffer_cap(1024 * 1024);
+    ntex::rt::spawn(async move {
+        let publish = fn_factory(async |_: &()| {
+            Ok::<_, std::io::Error>(InFlightService::new(1, LargeResponse(SIZE)))
+        });
+        let _ = server::Server::new(publish)
+            .run(Io::new(srv, SharedCfg::new("SRV")))
+            .await;
+    });
+
+    let io = Io::new(cli, SharedCfg::default());
+    let codec = Codec::default();
+    let _ = io.with_write_src(|dst| dst.extend_from_slice(PREFACE));
+    for frm in [
+        frame::Settings::default().into(),
+        frame::Settings::ack().into(),
+        request(1, "/", true),
+    ] {
+        io.send(frm, &codec).await.unwrap();
+    }
+
+    let recv = async || {
+        timeout(Millis(3_000), async {
+            loop {
+                match io.recv(&codec).await.unwrap().unwrap() {
+                    Frame::Settings(_) | Frame::WindowUpdate(_) | Frame::Headers(_) => {}
+                    frm => break frm,
+                }
+            }
+        })
+        .await
+        .expect("no frame")
+    };
+    // reads `size` bytes, returns `true` if the last frame ends the stream
+    let payload = async |mut size: usize| {
+        loop {
+            match recv().await {
+                Frame::Data(data) => {
+                    size -= data.payload().len();
+                    if size == 0 {
+                        break data.is_end_stream();
+                    }
+                }
+                frm => panic!("expected DATA: {frm:?}"),
+            }
+        }
+    };
+    assert!(!payload(WINDOW).await);
+
+    io.send(frame::Ping::new(*b"pingpong").into(), &codec)
+        .await
+        .unwrap();
+    match recv().await {
+        Frame::Ping(ping) => assert!(ping.is_ack()),
+        frm => panic!("expected PING ack: {frm:?}"),
+    }
+
+    for id in [StreamId::CON, 1.into()] {
+        io.send(frame::WindowUpdate::new(id, EXTRA).into(), &codec)
+            .await
+            .unwrap();
+    }
+    assert!(payload(EXTRA as usize).await);
 }
