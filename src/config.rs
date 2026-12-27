@@ -362,7 +362,7 @@ impl ServiceConfig {
     /// limited by
     /// [`set_max_concurrent_streams`](Self::set_max_concurrent_streams) and
     /// received data by the receive windows. A publish service that is not
-    /// ready pauses reading.
+    /// ready delays its calls. It pauses reading only when the connection starts.
     pub fn set_max_inflight_messages(self, _: u16) -> Self {
         self
     }

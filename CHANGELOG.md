@@ -16,8 +16,8 @@
   `SETTINGS` (RFC 9113 §6.5.3) while a handler runs. Before, the timeout was
   ignored and never checked again
 
-* Do not time out these answers while the publish or control service is not
-  ready, because they are not read then
+* Do not time out these answers while the connection start waits for the publish
+  or control service to be ready, because they are not read then
 
 ## [4.10.1] - 2026-12-24
 
