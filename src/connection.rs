@@ -756,19 +756,31 @@ impl ConnectionState {
     fn data_received(&self, size: u32) {
         self.recv_window.set(self.recv_window.get().dec(size));
         self.recv_size.set(self.recv_size.get() + size);
+        // data that stays unread can use up the window, then nothing is consumed later
+        self.update_recv_window();
     }
 
-    /// Releases consumed `DATA` and sends a connection `WINDOW_UPDATE` once
-    /// the configured threshold is reached.
+    /// Releases consumed `DATA`.
     fn data_consumed(&self, size: u32) {
-        let recv_size = self.recv_size.get() - size;
-        self.recv_size.set(recv_size);
+        self.recv_size.set(self.recv_size.get() - size);
+        self.update_recv_window();
+    }
 
+    /// Sends a connection `WINDOW_UPDATE` once the configured threshold is reached or
+    /// the update at least doubles the window.
+    ///
+    /// While unread data of some streams fills most of the window, the data consumed by
+    /// the others never reaches the threshold.
+    fn update_recv_window(&self) {
         let mut recv_window = self.recv_window.get();
+        let threshold = self
+            .local_config
+            .connection_window_sz_threshold
+            .min(recv_window.window_size());
         if let Some(val) = recv_window.update(
-            recv_size,
+            self.recv_size.get(),
             self.local_config.connection_window_sz,
-            self.local_config.connection_window_sz_threshold,
+            threshold,
         ) {
             let _ = self
                 .io

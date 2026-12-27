@@ -10,7 +10,7 @@ use ntex::util::{BytePages, Bytes, BytesMut};
 use ntex_codec::{Decoder, Encoder};
 use ntex_h2::client::{RecvStream, SendStream, SimpleClient};
 use ntex_h2::frame::{self, Frame, Reason, StreamId};
-use ntex_h2::{Codec, Message, MessageKind, OperationError, StreamEof, StreamError, server};
+use ntex_h2::{Capacity, Codec, Message, MessageKind, OperationError, StreamEof, StreamError, server};
 
 const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -54,6 +54,19 @@ impl RawServer {
             frames.push(frm);
         }
         frames
+    }
+
+    /// Increments of the `WindowUpdate` frames sent for a stream, or the connection if `id`
+    /// is 0, since frames were last read.
+    async fn window_updates(&self, id: u32) -> Vec<i32> {
+        self.frames()
+            .await
+            .into_iter()
+            .filter_map(|frm| match frm {
+                Frame::WindowUpdate(upd) if upd.stream_id() == id => Some(upd.size_increment()),
+                _ => None,
+            })
+            .collect()
     }
 
     async fn reset(&self, id: u32) -> Reason {
@@ -105,6 +118,29 @@ async fn request(client: &SimpleClient, method: Method, eof: bool) -> (SendStrea
         .send(method, "/".into(), HeaderMap::new(), eof)
         .await
         .unwrap()
+}
+
+/// Opens stream `id` with a `GET` request and receives the response headers.
+async fn open_response(client: &SimpleClient, srv: &RawServer, id: u32) -> (SendStream, RecvStream) {
+    let stream = request(client, Method::GET, true).await;
+    srv.response(id, HeaderMap::new(), false);
+    assert!(matches!(next(&stream.1).await, MessageKind::Headers { .. }));
+    stream
+}
+
+/// Receives `size` bytes on a stream and returns their capacity, dropping it consumes the data.
+async fn receive(srv: &RawServer, stream: &(SendStream, RecvStream), id: u32, size: usize) -> Capacity {
+    for chunk in vec![0u8; size].chunks(16_000) {
+        srv.send(frame::Data::new(id.into(), Bytes::copy_from_slice(chunk)));
+    }
+    let mut capacity = stream.1.stream().empty_capacity();
+    while capacity.size() < size {
+        match next(&stream.1).await {
+            MessageKind::Data(_, cap) => capacity += cap,
+            kind => panic!("unexpected message: {kind:?}"),
+        }
+    }
+    capacity
 }
 
 async fn next(rcv: &RecvStream) -> MessageKind {
@@ -1502,4 +1538,39 @@ async fn replies_are_bounded_during_write_backpressure() {
         }
     }
     assert_eq!(acks, PINGS);
+}
+
+/// STATEMENT: While unread data fills most of the connection window, data consumed on another
+/// stream keeps replenishing it, although it stays below the update threshold.
+///
+/// HOW:
+/// - Configure a 100,000-byte connection window, whose update threshold is 25,000 bytes, and
+///   leave 65,000 bytes of stream 1 unread.
+/// - Consume 15,000 bytes on stream 3 and assert no connection `WindowUpdate` is sent, because
+///   20,000 bytes of the window are left.
+/// - Consume 4,000 more and assert an update of 19,000, which more than doubles the 16,000
+///   bytes left.
+/// - Consume 10,000 bytes, then fill the 25,000 bytes left with unread data of stream 5, and
+///   assert the 10,000 bytes are returned although nothing is consumed anymore.
+#[ntex::test]
+async fn unread_streams_do_not_stall_connection_window() {
+    let cfg = SharedCfg::new("CLI")
+        .add(ntex_h2::ServiceConfig::new().set_initial_connection_window_size(100_000))
+        .build();
+    let (client, srv) = client_with_cfg(cfg).await;
+    let mut streams = Vec::new();
+    for id in [1, 3, 5] {
+        streams.push(open_response(&client, &srv, id).await);
+    }
+    let _ = srv.frames().await;
+
+    let _unread1 = receive(&srv, &streams[0], 1, 65_000).await;
+    drop(receive(&srv, &streams[1], 3, 15_000).await);
+    assert!(srv.window_updates(0).await.is_empty());
+    drop(receive(&srv, &streams[1], 3, 4_000).await);
+    assert_eq!(srv.window_updates(0).await, [19_000]);
+
+    drop(receive(&srv, &streams[1], 3, 10_000).await);
+    let _unread2 = receive(&srv, &streams[2], 5, 25_000).await;
+    assert_eq!(srv.window_updates(0).await, [10_000]);
 }
