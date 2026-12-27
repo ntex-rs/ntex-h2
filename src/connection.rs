@@ -21,6 +21,10 @@ pub(crate) type EitherError = Either<Error<ConnectionError>, StreamErrorInner>;
 /// Smallest blocked stream queue that is checked for closed streams.
 const MIN_BLOCKED_COMPACTION: usize = 32;
 
+/// Payload of the `PING` that measures a round trip of a graceful shutdown. It
+/// differs from keep-alive payloads, which count up from zero.
+const SHUTDOWN_PING: [u8; 8] = *b"shutdown";
+
 #[derive(Clone)]
 pub struct Connection(Rc<ConnectionState>);
 
@@ -53,6 +57,9 @@ bitflags::bitflags! {
         const READ_PAUSED             = 0b1000_0000_0000;
         /// A read pause ended since the last deadline.
         const READ_RESUMED            = 0b0001_0000_0000_0000;
+        /// The peer is asked to stop opening streams; new streams are accepted
+        /// until `DISCONNECT_WHEN_READY` is set.
+        const SHUTDOWN_NOTICE         = 0b0010_0000_0000_0000;
     }
 }
 
@@ -100,8 +107,8 @@ pub(crate) struct ConnectionState {
     timer_id: Cell<u64>,
     // last stream opened by the peer
     last_id: Cell<StreamId>,
-    // last stream ID of the sent graceful `GOAWAY`; later `GOAWAY` frames
-    // must not increase it (RFC 9113 §6.8)
+    // last stream ID of the sent final graceful `GOAWAY`; later `GOAWAY`
+    // frames must not increase it (RFC 9113 §6.8)
     go_away_last_id: Cell<Option<StreamId>>,
 
     local_config: Cfg<ServiceConfig>,
@@ -541,7 +548,26 @@ impl Connection {
         }
     }
 
-    /// Starts graceful shutdown.
+    /// Asks the client to stop opening streams before a graceful shutdown.
+    ///
+    /// Requests can be in flight, so new streams are accepted until the client
+    /// acknowledges the `PING` (RFC 9113 §6.8), see `recv_pong()`. The caller
+    /// limits this wait with `disconnect_when_ready()`.
+    ///
+    /// Must be called once. Does nothing if the final `GOAWAY` is already sent.
+    pub(crate) fn start_shutdown(&self) {
+        if !self.flags().contains(ConnectionFlags::DISCONNECT_WHEN_READY)
+            && !self.0.io.is_closed()
+            && self.check_error().is_ok()
+        {
+            log::trace!("{}: Sending shutdown notice", self.tag());
+            self.set_flags(ConnectionFlags::SHUTDOWN_NOTICE);
+            self.encode(frame::GoAway::new(frame::Reason::NO_ERROR).set_last_stream_id(StreamId::MAX));
+            self.encode(frame::Ping::new(SHUTDOWN_PING));
+        }
+    }
+
+    /// Starts graceful disconnect.
     ///
     /// New streams are refused, and the connection closes once all streams
     /// and reservations are released.
@@ -1506,6 +1532,11 @@ impl RecvHalfConnection {
         // only the ack for the last keep-alive ping proves the peer is alive
         if *ping.payload() == self.0.ping_payload.get() {
             self.set_flags(ConnectionFlags::RECV_PONG);
+        } else if *ping.payload() == SHUTDOWN_PING
+            && self.0.flags.get().contains(ConnectionFlags::SHUTDOWN_NOTICE)
+        {
+            // the client has seen the shutdown notice, all its streams are known
+            Connection(self.0.clone()).disconnect_when_ready();
         } else {
             log::trace!("{}: unexpected ping ack {:?}", self.tag(), ping.payload());
         }
@@ -3750,12 +3781,16 @@ mod tests {
         );
     }
 
-    /// STATEMENT: Shutdown refuses new streams without exhausting the reset limit or disrupting
-    /// the connection.
+    /// STATEMENT: Shutdown accepts streams until the peer confirms the shutdown notice (RFC 9113
+    /// §6.8), then refuses new streams without exhausting the reset limit or disrupting the
+    /// connection.
     ///
     /// HOW:
     /// - Trigger `ServiceConfig::shutdown` from an open request, acknowledge the server settings,
-    ///   and verify a `GoAway` with `Reason::NO_ERROR` names that stream.
+    ///   and verify a `GoAway` with `Reason::NO_ERROR` and `StreamId::MAX`, then a `Ping`.
+    /// - Open a second stream, send an acknowledgment with another payload and a `Ping`, and
+    ///   verify the next frame is the answer to the `Ping`, so neither changed the shutdown.
+    /// - Acknowledge the shutdown `Ping` and verify the final `GoAway` names the second stream.
     /// - Open 32 later streams, verify each receives `Reason::REFUSED_STREAM`, and send late
     ///   data for each refused stream.
     /// - Open a stream with `END_STREAM`, verify it is refused, and verify later data on it
@@ -3814,7 +3849,29 @@ mod tests {
         sleep(Millis(100)).await;
         io.send(frame::Settings::ack().into(), &codec).await.unwrap();
 
-        // shutdown is announced, the open stream is processed
+        // shutdown is announced, streams on their way are still accepted
+        let frm = goaway(io.recv(&codec).await.unwrap().unwrap());
+        assert_eq!(frm.reason(), Reason::NO_ERROR);
+        assert_eq!(frm.last_stream_id(), frame::StreamId::MAX);
+        let ping = match io.recv(&codec).await.unwrap().unwrap() {
+            frame::Frame::Ping(ping) if !ping.is_ack() => ping,
+            frm => panic!("expected ping: {frm:?}"),
+        };
+
+        id = id.next_id().unwrap();
+        let hdrs = frame::Headers::new(id, pseudo.clone(), HeaderMap::new(), false);
+        io.send(hdrs.into(), &codec).await.unwrap();
+        io.send(frame::Ping::pong([9; 8]).into(), &codec).await.unwrap();
+        io.send(frame::Ping::new([1; 8]).into(), &codec).await.unwrap();
+        assert_eq!(
+            io.recv(&codec).await.unwrap().unwrap(),
+            frame::Frame::Ping(frame::Ping::pong([1; 8]))
+        );
+
+        // the peer has seen the notice, the open streams are processed
+        io.send(frame::Ping::pong(*ping.payload()).into(), &codec)
+            .await
+            .unwrap();
         let frm = goaway(io.recv(&codec).await.unwrap().unwrap());
         assert_eq!(frm.reason(), Reason::NO_ERROR);
         assert_eq!(frm.last_stream_id(), id);
