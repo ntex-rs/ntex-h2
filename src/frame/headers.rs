@@ -240,9 +240,10 @@ impl Headers {
     ///
     /// Fails with:
     /// - [`FrameError::Hpack`] if HPACK decoding fails;
-    /// - [`FrameError::MalformedMessage`] if a pseudo-header is repeated, invalid or follows
-    ///   a regular field, or a field is connection-specific, has edge whitespace or is a `te`
-    ///   other than `trailers` (RFC 9113 §8.2, §8.3);
+    /// - [`FrameError::MalformedMessage`] if a field has an invalid name or value, a
+    ///   pseudo-header is unknown, repeated or follows a regular field, or a field is
+    ///   connection-specific, has edge whitespace or is a `te` other than `trailers`
+    ///   (RFC 9113 §8.2, §8.3);
     /// - [`FrameError::TooManyHeaders`] if the block has more than `max_headers` regular
     ///   fields, or its header list size (name + value + 32 per field, RFC 9113 §6.5.2)
     ///   exceeds `max_list_size`.
@@ -480,7 +481,7 @@ impl HeaderBlock {
 
         // A malformed header block is a stream error, but the HPACK state is
         // connection-level, so decoding must complete to keep it in sync.
-        let res = decoder.decode(src, |header| {
+        let res = decoder.decode_message(src, |header| {
             use crate::hpack::Header;
 
             // Once a limit is exceeded, the remaining fields are decoded only to keep the
@@ -535,13 +536,14 @@ impl HeaderBlock {
                 }
             }
         });
-        // A pseudo-header value has a control character, space or DEL (RFC 9113 §8.2.1)
-        let invalid_pseudo = decoder.take_invalid_pseudo();
+        // A field has an invalid name or value, or is an unknown pseudo-header
+        // (RFC 9113 §8.2.1 and §8.3)
+        malformed |= decoder.take_malformed();
 
         if let Err(e) = res {
             log::trace!("hpack decoding error; err={e:?}");
             Err(e.into())
-        } else if malformed || invalid_pseudo {
+        } else if malformed {
             log::trace!("malformed message");
             Err(FrameError::MalformedMessage)
         } else if too_many_headers {

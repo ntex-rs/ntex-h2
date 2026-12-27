@@ -63,6 +63,10 @@
   acknowledged `SETTINGS`, because it does not know the stream limit yet. Before, a burst
   of requests on a new connection could close it with `ENHANCE_YOUR_CALM`
 
+* Reset only the stream of a request, response or trailers with an invalid field name
+  or value, or an unknown pseudo-header (RFC 9113 §8.1.1). Before, the connection was
+  closed and all its requests failed
+
 ## [4.10.1] - 2026-12-24
 
 * Accept frames up to `ServiceConfig::set_max_frame_size()` from the start of the
